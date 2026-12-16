@@ -140,6 +140,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`ldxr` + `cmp` + `b.ne` + `stxr` CAS retry loop](analyses.md#exclusive-monitor-retry-loop-foldable-into-an-lse-atomic-feature-gated--m-lse) | `mov` + `cas` + `cmp` (`-m lse`) |
 | [`mov #C` + `orr Xd, x28, Xc` (V8 cage base)](analyses.md#mov--cage-base-orr-foldable-to-add-immediate-feature-gated--m-v8) | `add Xd, x28, #C` (`-m v8`) |
 | [`movprfx z0, z0`, `movprfx z0.s, p1/m, z0.s`](analyses.md#movprfx-of-a-register-onto-itself) | deleted: the prefix copies a register onto itself |
+| [`ands`/`brkas`/`cmpeq`/`pfirst`/`ptrues` ... + `ptest` of its result under the same predicate](analyses.md#redundant-ptest-after-a-flag-setting-predicate-operation) | `ptest` deleted: NZCV already holds the test |
 | [`fmul` + in-place `fneg`](analyses.md#fmul--fneg-foldable-to-fnmul) | `fnmul` (bit-exact in every rounding mode) |
 | [`fsub` + `fabs` of the difference](analyses.md#fsub--fabs-foldable-to-fabd) | `fabd` (bit-exact in every rounding mode) |
 | [`mov #0` + `str`/`stp`/`add`/`and`/`csel`/`ccmp`/`adc` use](analyses.md#mov-0--use-foldable-to-zr) | use `wzr`/`xzr` |

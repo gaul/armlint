@@ -1,0 +1,35 @@
+redundant PTEST after a flag-setting predicate operation at offset: 0x0 <_main>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  ands p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0xc <_main+0xc>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  brkbs p1.b, p9/z, p2.b
+  ptest p9, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0x18 <_main+0x18>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  cmpeq p1.b, p0/z, z1.b, z2.b
+  ptest p0, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0x24 <_main+0x24>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  pfirst p1.b, p0, p1.b
+  ptest p0, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0x30 <_main+0x30>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  pnext p1.b, p0, p1.b
+  ptest p0, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0x3c <_main+0x3c>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  rdffrs p1.b, p0/z
+  ptest p0, p1.b
+
+redundant PTEST after a flag-setting predicate operation at offset: 0x48 <_main+0x48>: -> delete the ptest: NZCV already holds its result (2 instructions)
+  ptrues p1.d, vl8
+  ptest p1, p1.b
+
+Optimization opportunities by type:
+       7  redundant PTEST after a flag-setting predicate operation
+
+Optimization opportunities by function:
+       7  _main
+
+7 optimization opportunities in 48 instructions

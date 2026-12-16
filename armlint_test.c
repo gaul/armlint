@@ -14878,6 +14878,112 @@ static void test_movprfx_self(void)
     }
 }
 
+// A table of two-instruction windows run under one finding name.
+typedef struct {
+    uint32_t first;
+    uint32_t second;
+    int want;
+} pair_case;
+
+static void run_pair_cases(const pair_case *cases, size_t n,
+                           const char *name)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint8_t code[12];
+        write_le32(&code[0], cases[i].first);
+        write_le32(&code[4], cases[i].second);
+        write_le32(&code[8], 0xd65f03c0u);      // ret
+        assert(run_named_check(code, 12, name) == cases[i].want);
+    }
+}
+
+static void test_ptest_redundant(void)
+{
+    static const char *const kName =
+        "redundant PTEST after a flag-setting predicate operation";
+    static const pair_case cases[] = {
+        { 0x25434041u, 0x2550c020u, 1 },
+            // ands p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25437c54u, 0x2550fc80u, 1 },
+            // bics p4.b, p15/z, p2.b, p3.b ; ptest p15, p4.b
+        { 0x25434241u, 0x2550c020u, 1 },
+            // eors p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25c34251u, 0x2550c020u, 1 },
+            // nands p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25c34241u, 0x2550c020u, 1 },
+            // nors p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25c34051u, 0x2550c020u, 1 },
+            // orns p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25c34041u, 0x2550c020u, 1 },
+            // orrs p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25504041u, 0x2550c020u, 1 },
+            // brkas p1.b, p0/z, p2.b ; ptest p0, p1.b
+        { 0x25d06441u, 0x2550e420u, 1 },
+            // brkbs p1.b, p9/z, p2.b ; ptest p9, p1.b
+        { 0x2543c041u, 0x2550c020u, 1 },
+            // brkpas p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x2543c051u, 0x2550c020u, 1 },
+            // brkpbs p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x2558f001u, 0x2550c020u, 1 },
+            // rdffrs p1.b, p0/z ; ptest p0, p1.b
+        { 0x2558c001u, 0x2550c020u, 1 },
+            // pfirst p1.b, p0, p1.b ; ptest p0, p1.b
+        { 0x2519c401u, 0x2550c020u, 1 },
+            // pnext p1.b, p0, p1.b ; ptest p0, p1.b
+        { 0x2519e3e1u, 0x2550c420u, 1 },
+            // ptrues p1.b ; ptest p1, p1.b
+        { 0x25d9e101u, 0x2550c420u, 1 },
+            // ptrues p1.d, vl8 ; ptest p1, p1.b
+        { 0x2402a021u, 0x2550c020u, 1 },
+            // cmpeq p1.b, p0/z, z1.b, z2.b ; ptest p0, p1.b
+        { 0x24022031u, 0x2550c020u, 1 },
+            // cmpne p1.b, p0/z, z1.b, z2.d ; ptest p0, p1.b
+        { 0x24026021u, 0x2550c020u, 1 },
+            // cmplt p1.b, p0/z, z1.b, z2.d ; ptest p0, p1.b
+        { 0x24021c31u, 0x2550dc20u, 1 },
+            // cmphi p1.b, p7/z, z1.b, z2.b ; ptest p7, p1.b
+        { 0x251d0031u, 0x2550c020u, 1 },
+            // cmpgt p1.b, p0/z, z1.b, #-3 ; ptest p0, p1.b
+        { 0x2420e031u, 0x2550c020u, 1 },
+            // cmpls p1.b, p0/z, z1.b, #3 ; ptest p0, p1.b
+        { 0x25434041u, 0x2550c820u, 0 },
+            // ands p1.b, p0/z, p2.b, p3.b ; ptest p2, p1.b
+        { 0x25434041u, 0x2550c040u, 0 },
+            // ands p1.b, p0/z, p2.b, p3.b ; ptest p0, p2.b
+        { 0x25434040u, 0x2550c000u, 0 },
+            // ands p0.b, p0/z, p2.b, p3.b ; ptest p0, p0.b
+        { 0x25034041u, 0x2550c020u, 0 },
+            // and p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25584041u, 0x2550c020u, 0 },
+            // brkns p1.b, p0/z, p2.b, p1.b ; ptest p0, p1.b
+        { 0x2559c401u, 0x2550c020u, 0 },
+            // pnext p1.h, p0, p1.h ; ptest p0, p1.b
+        { 0x2442a021u, 0x2550c020u, 0 },
+            // cmpeq p1.h, p0/z, z1.h, z2.h ; ptest p0, p1.b
+        { 0x25c18021u, 0x2550c020u, 0 },
+            // cmpeq p1.d, p0/z, z1.d, #1 ; ptest p0, p1.b
+        { 0x24a04021u, 0x2550c020u, 0 },
+            // cmphs p1.s, p0/z, z1.s, #1 ; ptest p0, p1.b
+        { 0x2519e3e1u, 0x2550c020u, 0 },
+            // ptrues p1.b ; ptest p0, p1.b
+        { 0x25211c01u, 0x2550c020u, 0 },
+            // whilelo p1.b, x0, x1 ; ptest p0, p1.b
+        { 0x65c26021u, 0x2550c020u, 0 },
+            // fcmeq p1.d, p0/z, z1.d, z2.d ; ptest p0, p1.b
+    };
+    run_pair_cases(cases, sizeof(cases) / sizeof(cases[0]), kName);
+
+    // Strict adjacency: ands ; nop ; ptest.
+    {
+        uint8_t code[16];
+        write_le32(&code[0], 0x25434041u);
+        write_le32(&code[4], 0xd503201fu);
+        write_le32(&code[8], 0x2550c020u);
+        write_le32(&code[12], 0xd65f03c0u);
+        assert(run_named_check(code, 16, kName) == 0);
+    }
+}
+
 static void test_fmul_fneg_fold(void)
 {
     uint8_t code[12];
@@ -26788,6 +26894,7 @@ int main(void)
     test_udiv_msub_remainder();
     test_fmul_fneg_fold();
     test_movprfx_self();
+    test_ptest_redundant();
     test_fsub_fabs_fold();
     test_ldr_cvtf_fold();
     test_mov_fmov_imm_fold();

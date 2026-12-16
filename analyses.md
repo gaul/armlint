@@ -6133,6 +6133,48 @@ there, so they would want the pool bit alone.
   predicates: identical results, and different ones for the zeroing
   form and for another source.
 
+## redundant PTEST after a flag-setting predicate operation
+
+* SVE's `ptest pg, pn.b` sets NZCV from the predicate `pn` under `pg`:
+  N if the first active element is true, Z if no active element is, C
+  if the last active element is not. The flag-setting predicate
+  instructions end with the same test of their own result, so a
+  `ptest` of that result under the same governing predicate sets the
+  flags to what they are:
+
+  ```
+  ands  p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b                  ->  delete
+  b.ne  loop
+  ```
+
+* Matched before the `ptest`: `ands`, `bics`, `eors`, `nands`,
+  `nors`, `orns`, `orrs`, `brkas`, `brkbs`, `brkpas`, `brkpbs`,
+  `rdffrs` and `pfirst`; `pnext` and the integer `cmp<cc>` (vector,
+  wide and immediate forms) at byte elements; and `ptrues` at any
+  element size before `ptest pd, pd.b`.
+* Not matched, each for a difference in the flags:
+  * `pnext` and `cmp<cc>` at halfword, word or doubleword elements.
+    They test one bit of `pg` per element; `ptest` tests every bit,
+    and a `pg` with a bit set elsewhere gives other flags. `ptrues` is
+    exempt because both operands of its `ptest` are its own result,
+    which has one bit per element.
+  * An instruction that overwrote its governing predicate (`ands
+    p0.b, p0/z, ...`): it tested under the old `p0`.
+  * `brkns` and `while<cc>`, which test under an all-true predicate,
+    not the one named.
+  * The FP compares, which set no flags.
+* Soundness: the two instructions are adjacent, the `ptest` writes
+  NZCV only, and NZCV already holds the value. No liveness is needed.
+* **Verification.** `test_ptest_redundant` (35 word-level cases) and
+  `fixtures/ptest_redundant.s`. Under QEMU 11.1 (`-cpu max`,
+  2026-12-16), each sequence was run with and without the `ptest`
+  from 4,000 random predicate, vector and NZCV states, and the flags
+  and predicates compared: identical for all 384 sequences of the
+  matched forms; different for all 6 `brkns` sequences (which a first
+  draft matched), all 18 wider `pnext` and 394 of the 480 wider
+  `cmp<cc>`.
+
 ## FMUL + FNEG foldable to FNMUL
 
 * `fmul d0, d1, d2 ; fneg d0, d0` instead of `fnmul d0, d1, d2`.

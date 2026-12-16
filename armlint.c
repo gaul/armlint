@@ -1942,6 +1942,15 @@ struct armlint_state {
     size_t mpx_offset;
     char mpx_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending SVE predicate instruction that set NZCV to
+    // PredTest(ptr_pg, ptr_pd) over byte elements, awaiting an
+    // adjacent PTEST of the same two (check_ptest_redundant).
+    bool ptr_active;
+    unsigned ptr_pg;
+    unsigned ptr_pd;
+    size_t ptr_offset;
+    char ptr_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending scalar FSUB (S or D) awaiting an adjacent FABS of its
     // destination (check_fsub_fabs_fold): the pair is FABD, whose
     // pseudocode applies FPAbs to the FPSub result. fab_type is the
@@ -3402,6 +3411,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->rem_active = false;
     state->fmn_active = false;
     state->mpx_active = false;
+    state->ptr_active = false;
     state->s3_active = false;
     state->fab_active = false;
     state->asc_active = false;
@@ -20704,6 +20714,108 @@ bool check_movprfx_self(armlint_state *state, const cs_insn *insn,
     return true;
 }
 
+// PTEST pg, pn.b.
+static bool sve_ptest(uint32_t op, unsigned *pg, unsigned *pn)
+{
+    if ((op & 0xFFFFC21Fu) != 0x2550C000u) {
+        return false;
+    }
+    *pg = (op >> 10) & 0xFu;
+    *pn = (op >> 5) & 0xFu;
+    return true;
+}
+
+// Whether the word is an SVE instruction that writes a predicate pd
+// and sets NZCV to PredTest(pg, pd) with byte elements, which is what
+// `ptest pg, pd.b` computes. The flag-setting predicate operations
+// have byte elements by definition; PNEXT and the integer compares
+// are taken at byte size only, since at a wider size they test one
+// bit of pg per element where PTEST tests every bit. PTRUES tests its
+// result under itself, at any size: both operands then have one bit
+// per element. BRKNS tests under an all-true predicate, not pg, and
+// the WHILE instructions likewise.
+static bool sve_sets_ptest_flags(uint32_t op, unsigned *pg, unsigned *pd)
+{
+    *pd = op & 0xFu;
+    if ((op & 0xFF70C000u) == 0x25404000u) {
+        // ANDS, BICS, EORS, ORRS, ORNS, NORS, NANDS. The S form of
+        // SEL (op = 0, o2 = o3 = 1) is unallocated.
+        *pg = (op >> 10) & 0xFu;
+        return (op & 0x00800210u) != 0x00000210u;
+    }
+    if ((op & 0xFF7FC210u) == 0x25504000u           // BRKAS, BRKBS
+            || (op & 0xFFF0C200u) == 0x2540C000u) { // BRKPAS, BRKPBS
+        *pg = (op >> 10) & 0xFu;
+        return true;
+    }
+    if ((op & 0xFFFFFE10u) == 0x2558F000u           // RDFFRS
+            || (op & 0xFFFFFE10u) == 0x2558C000u    // PFIRST
+            || (op & 0xFFFFFE10u) == 0x2519C400u) { // PNEXT, bytes
+        *pg = (op >> 5) & 0xFu;
+        return true;
+    }
+    if ((op & 0xFF3FFC10u) == 0x2519E000u) {        // PTRUES
+        *pg = *pd;
+        return true;
+    }
+    if ((op & 0xFFE00000u) == 0x24000000u           // CMP<cc>, vectors
+            || (op & 0xFFE00000u) == 0x24200000u    // unsigned immediate
+            || (op & 0xFFE04000u) == 0x25000000u) { // signed immediate
+        *pg = (op >> 10) & 0x7u;
+        return true;
+    }
+    return false;
+}
+
+bool check_ptest_redundant(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->ptr_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+    unsigned pg;
+    unsigned pd;
+
+    // (1) Close: a PTEST of the pending instruction's result under
+    //     its governing predicate recomputes the flags NZCV holds.
+    //     Deleting it changes nothing else, so no liveness is needed.
+    if (state->ptr_active && sve_ptest(op, &pg, &pd)
+            && pg == state->ptr_pg && pd == state->ptr_pd) {
+        out->name = "redundant PTEST after a flag-setting predicate "
+            "operation";
+        out->start_offset = state->ptr_offset;
+        out->insn_count = 2;
+        clear_finding_strings(out);
+        snprintf(out->detail, sizeof(out->detail),
+            "-> delete the ptest: NZCV already holds its result");
+        finding_delete(out, offset);
+        snprintf(out->lines[0], sizeof(out->lines[0]),
+            "%s", state->ptr_disasm);
+        snprintf(out->lines[1], sizeof(out->lines[1]),
+            "%s %s", insn->mnemonic, insn->op_str);
+        produced = true;
+    }
+    // Strict adjacency: clear regardless of match.
+    state->ptr_active = false;
+
+    // (2) Open. An instruction that overwrote its own governing
+    //     predicate tested under the old one, which a later PTEST
+    //     cannot name; PTRUES, governed by its result, is exempt.
+    if (sve_sets_ptest_flags(op, &pg, &pd)
+            && (pg != pd || (op & 0xFF3FFC10u) == 0x2519E000u)) {
+        state->ptr_active = true;
+        state->ptr_pg = pg;
+        state->ptr_pd = pd;
+        state->ptr_offset = offset;
+        snprintf(state->ptr_disasm, sizeof(state->ptr_disasm),
+            "%s %s", insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 // Three-same vector logic ops share one encoding class and differ
 // only in U (bit 29) and size (bits 23..22): AND/BIC/ORR/ORN at U = 0
 // and EOR/BSL/BIT/BIF at U = 1. Pinning both, plus Q = 1 for the 16B
@@ -31207,6 +31319,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_udiv_msub_remainder,
     check_fmul_fneg_fold,
     check_movprfx_self,
+    check_ptest_redundant,
     check_fsub_fabs_fold,
     check_sha3_fold,
     check_ldr_cvtf_fold,

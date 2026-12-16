@@ -2365,6 +2365,20 @@ bool check_fmul_fneg_fold(armlint_state *state, const cs_insn *insn,
 bool check_movprfx_self(armlint_state *state, const cs_insn *insn,
                         size_t offset, armlint_finding *out);
 
+// An SVE `ptest pg, pd.b` straight after an instruction that wrote pd
+// and set NZCV to that very test: the flag-setting predicate
+// operations governed by pg (ANDS, BICS, EORS, NANDS, NORS, ORNS,
+// ORRS, BRKAS, BRKBS, BRKPAS, BRKPBS, RDFFRS), PFIRST, PNEXT and the
+// integer CMP<cc> at byte elements, and PTRUES at any size before
+// `ptest pd, pd.b`. The PTEST deletes. Not matched: PNEXT and CMP<cc>
+// at wider elements, whose flags test one bit of pg per element
+// where PTEST tests every bit; an instruction that overwrote its own
+// governing predicate; BRKNS and WHILE<cc>, which test under an
+// all-true predicate. Reported as "redundant PTEST after a
+// flag-setting predicate operation".
+bool check_ptest_redundant(armlint_state *state, const cs_insn *insn,
+                           size_t offset, armlint_finding *out);
+
 // Detect a scalar FSUB (S or D) immediately followed by an FABS of
 // its destination; the pair is a single FABD:
 //   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2
