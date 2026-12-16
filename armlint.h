@@ -2356,6 +2356,15 @@ bool check_udiv_msub_remainder(armlint_state *state, const cs_insn *insn,
 bool check_fmul_fneg_fold(armlint_state *state, const cs_insn *insn,
                           size_t offset, armlint_finding *out);
 
+// An SVE MOVPRFX whose source is its destination and that is
+// unpredicated (`movprfx z0, z0`) or merging (`movprfx z0.s, p1/m,
+// z0.s`). It writes the register the value it holds, and the
+// instruction it prefixes gives the same result alone, so it deletes.
+// The zeroing form (`p1/z`) clears the inactive elements and is not
+// reported. Reported as "MOVPRFX of a register onto itself".
+bool check_movprfx_self(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out);
+
 // Detect a scalar FSUB (S or D) immediately followed by an FABS of
 // its destination; the pair is a single FABD:
 //   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2

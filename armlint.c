@@ -20673,6 +20673,37 @@ bool check_fmul_fneg_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// SVE MOVPRFX of a register onto itself: the unpredicated form
+// copies zd to zd, and the merging form copies zd's active elements
+// to zd and keeps the others. Neither changes anything, and the
+// instruction after it computes the same without a prefix. The
+// zeroing form clears the inactive elements and is not matched.
+bool check_movprfx_self(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out)
+{
+    (void)state;
+    if (insn->size != 4) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool unpredicated = (op & 0xFFFFFC00u) == 0x0420BC00u;
+    bool merging = (op & 0xFF3FE000u) == 0x04112000u;
+    unsigned zd = op & 0x1Fu;
+    if ((!unpredicated && !merging) || ((op >> 5) & 0x1Fu) != zd) {
+        return false;
+    }
+    out->name = "MOVPRFX of a register onto itself";
+    out->start_offset = offset;
+    out->insn_count = 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> delete: writes z%u its own value", zd);
+    finding_delete(out, offset);
+    snprintf(out->lines[0], sizeof(out->lines[0]),
+        "%s %s", insn->mnemonic, insn->op_str);
+    return true;
+}
+
 // Three-same vector logic ops share one encoding class and differ
 // only in U (bit 29) and size (bits 23..22): AND/BIC/ORR/ORN at U = 0
 // and EOR/BSL/BIT/BIF at U = 1. Pinning both, plus Q = 1 for the 16B
@@ -31175,6 +31206,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_mov_madd_fold,
     check_udiv_msub_remainder,
     check_fmul_fneg_fold,
+    check_movprfx_self,
     check_fsub_fabs_fold,
     check_sha3_fold,
     check_ldr_cvtf_fold,

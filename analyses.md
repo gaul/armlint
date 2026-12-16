@@ -6107,6 +6107,32 @@ there, so they would want the pool bit alone.
   rewritten to `ldr x8, L`, that check may further fold it to a
   `mov`/`movi` when the pooled value is immediate-encodable.
 
+## MOVPRFX of a register onto itself
+
+* SVE's `movprfx zd, zn` copies `zn` to `zd` ahead of a destructive
+  operation on `zd`. With `zn` = `zd` there is nothing to copy:
+
+  ```
+  movprfx z0, z0                  ->  (delete)
+  add     z0.b, p0/m, z0.b, z1.b      add z0.b, p0/m, z0.b, z1.b
+  ```
+
+  The merging form is the same: `movprfx z3.s, p2/m, z3.s` copies the
+  active elements of `z3` onto themselves and keeps the inactive ones.
+* The zeroing form is not matched. `movprfx z3.s, p2/z, z3.s` clears
+  the inactive elements, which is how a merging operation is given
+  zeroing behaviour.
+* Soundness: the architecture defines the pair as the copy followed
+  by the operation, the copy leaves `zd` as it was, and the operation
+  is a complete instruction without its prefix. Nothing else is
+  written, so the deletion needs no liveness.
+* **Verification.** `test_movprfx_self` (7 word-level cases) and
+  `fixtures/movprfx_self.s`. Under QEMU 11.1 (`-cpu max`, 2026-12-16),
+  4,000 random register states for each of 48 pairs with and without
+  the prefix, `add` and `mla` at four element sizes and three
+  predicates: identical results, and different ones for the zeroing
+  form and for another source.
+
 ## FMUL + FNEG foldable to FNMUL
 
 * `fmul d0, d1, d2 ; fneg d0, d0` instead of `fnmul d0, d1, d2`.

@@ -1,0 +1,13 @@
+MOVPRFX of a register onto itself at offset: 0x0 <_main>: -> delete: writes z0 its own value (1 instructions)
+  movprfx z0, z0
+
+MOVPRFX of a register onto itself at offset: 0x8 <_main+0x8>: -> delete: writes z3 its own value (1 instructions)
+  movprfx z3.s, p2/m, z3.s
+
+Optimization opportunities by type:
+       2  MOVPRFX of a register onto itself
+
+Optimization opportunities by function:
+       2  _main
+
+2 optimization opportunities in 9 instructions

@@ -14844,6 +14844,40 @@ static void fneg_scalar(uint8_t out[4], unsigned type, unsigned rd,
         | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
 }
 
+static void test_movprfx_self(void)
+{
+    static const char *const kName = "MOVPRFX of a register onto itself";
+    static const struct {
+        uint32_t word;
+        int want;
+    } cases[] = {
+        { 0x0420bc00u, 1 },     // movprfx z0, z0
+        { 0x0420bfffu, 1 },     // movprfx z31, z31
+        { 0x04912863u, 1 },     // movprfx z3.s, p2/m, z3.s
+        { 0x04110000u | 0x2000u | (7u << 10) | (9u << 5) | 9u, 1 },
+                                // movprfx z9.b, p7/m, z9.b
+        // The zeroing form clears the inactive elements.
+        { 0x04902863u, 0 },     // movprfx z3.s, p2/z, z3.s
+        // Another source.
+        { 0x0420bce0u, 0 },     // movprfx z0, z7
+        { 0x041124e0u, 0 },     // movprfx z0.b, p1/m, z7.b
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[12];
+        write_le32(&code[0], cases[i].word);
+        // add zd.T, p/m, zd.T, z1.T, to match the prefix.
+        unsigned zd = cases[i].word & 0x1fu;
+        bool unpredicated = (cases[i].word >> 24) == 0x04u
+            && ((cases[i].word >> 10) & 0x3fu) == 0x2fu
+            && ((cases[i].word >> 21) & 1u) != 0;
+        write_le32(&code[4], unpredicated
+            ? 0x04000020u | zd
+            : 0x04000020u | (cases[i].word & 0x00c01c00u) | zd);
+        write_le32(&code[8], 0xd65f03c0u);      // ret
+        assert(run_named_check(code, 12, kName) == cases[i].want);
+    }
+}
+
 static void test_fmul_fneg_fold(void)
 {
     uint8_t code[12];
@@ -26753,6 +26787,7 @@ int main(void)
     test_mov_madd_fold();
     test_udiv_msub_remainder();
     test_fmul_fneg_fold();
+    test_movprfx_self();
     test_fsub_fabs_fold();
     test_ldr_cvtf_fold();
     test_mov_fmov_imm_fold();
