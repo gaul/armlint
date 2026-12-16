@@ -1961,6 +1961,20 @@ struct armlint_state {
     char pts_text[ARMLINT_FINDING_LINE_LEN];
     char pts_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // A constant MOV and an SVE RDVL, adjacent and in either order,
+    // awaiting the MUL or MADD of the two (check_rdvl_mul_fold).
+    // rvm_active says the previous instruction was one of them, and
+    // rvm_have_mov / rvm_have_rdvl which have been seen.
+    bool rvm_active;
+    bool rvm_have_mov;
+    bool rvm_have_rdvl;
+    unsigned rvm_mov_reg;
+    unsigned rvm_rdvl_reg;
+    int64_t rvm_mov_value;
+    int rvm_rdvl_imm;
+    size_t rvm_offset;
+    char rvm_disasm[2][ARMLINT_FINDING_LINE_LEN];
+
     // Pending scalar FSUB (S or D) awaiting an adjacent FABS of its
     // destination (check_fsub_fabs_fold): the pair is FABD, whose
     // pseudocode applies FPAbs to the FPSub result. fab_type is the
@@ -3423,6 +3437,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->mpx_active = false;
     state->ptr_active = false;
     state->pts_active = false;
+    state->rvm_active = false;
     state->s3_active = false;
     state->fab_active = false;
     state->asc_active = false;
@@ -20947,6 +20962,168 @@ bool check_ptest_fold(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// The value of a one-instruction constant MOV: MOVZ or MOVN, X or W.
+static bool rvm_mov_const(uint32_t op, unsigned *rd, int64_t *value)
+{
+    if ((op & 0x1F800000u) != 0x12800000u) {
+        return false;
+    }
+    bool sf = (op >> 31) != 0;
+    unsigned opc = (op >> 29) & 0x3u;
+    unsigned hw = (op >> 21) & 0x3u;
+    if ((opc != 0u && opc != 2u) || (!sf && hw > 1u)) {
+        return false;
+    }
+    uint64_t v = (uint64_t)((op >> 5) & 0xFFFFu) << (16u * hw);
+    if (opc == 0u) {
+        v = ~v;
+    }
+    if (!sf) {
+        v &= 0xFFFFFFFFu;
+    }
+    *rd = op & 0x1Fu;
+    *value = (int64_t)v;
+    return true;
+}
+
+// The one or two instructions that compute m vector lengths into xd,
+// or add them to xn when xn is not 31: RDVL and ADDVL take a
+// multiplier of -32..31, two of them reach -64..62, and a multiple of
+// a power of two takes an RDVL and a shift. False when m needs more.
+static bool rvm_rewrite(int64_t m, unsigned xd, unsigned xn, char *buf,
+                        size_t cap)
+{
+    bool add = xn != 31;
+    if (m >= -32 && m <= 31) {
+        if (add) {
+            snprintf(buf, cap, "-> addvl x%u, x%u, #%d", xd, xn, (int)m);
+        } else {
+            snprintf(buf, cap, "-> rdvl x%u, #%d", xd, (int)m);
+        }
+        return true;
+    }
+    if (m >= -64 && m <= 62) {
+        int first = m < 0 ? -32 : 31;
+        int second = (int)m - first;
+        if (add) {
+            snprintf(buf, cap, "-> addvl x%u, x%u, #%d ; addvl x%u, x%u, #%d",
+                xd, xn, first, xd, xd, second);
+        } else {
+            snprintf(buf, cap, "-> rdvl x%u, #%d ; addvl x%u, x%u, #%d",
+                xd, first, xd, xd, second);
+        }
+        return true;
+    }
+    unsigned shift = 0;
+    while ((m & 1) == 0) {
+        m /= 2;
+        shift++;
+    }
+    // The shifted form computes the multiple in xd before it reads
+    // xn.
+    if (m < -32 || m > 31 || (add && xd == xn)) {
+        return false;
+    }
+    if (add) {
+        snprintf(buf, cap, "-> rdvl x%u, #%d ; add x%u, x%u, x%u, lsl #%u",
+            xd, (int)m, xd, xn, xd, shift);
+    } else {
+        snprintf(buf, cap, "-> rdvl x%u, #%d ; lsl x%u, x%u, #%u",
+            xd, (int)m, xd, xd, shift);
+    }
+    return true;
+}
+
+bool check_rdvl_mul_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->rvm_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool was_active = state->rvm_active;
+    state->rvm_active = false;
+
+    // (1) Close: MUL or MADD (X form) of the constant and the vector
+    //     length. The product is constant * imm vector lengths in
+    //     bytes, modulo 2^64 in both spellings. The rewrite writes
+    //     neither source, so the destination must be one of them and
+    //     the other must be dead afterward; the addend must be
+    //     neither.
+    if (was_active && state->rvm_have_mov && state->rvm_have_rdvl
+            && (op & 0xFFE08000u) == 0x9B000000u) {
+        unsigned rd = op & 0x1Fu;
+        unsigned rn = (op >> 5) & 0x1Fu;
+        unsigned ra = (op >> 10) & 0x1Fu;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        unsigned mov = state->rvm_mov_reg;
+        unsigned vl = state->rvm_rdvl_reg;
+        int64_t m = state->rvm_mov_value * state->rvm_rdvl_imm;
+        char detail[ARMLINT_FINDING_DETAIL_LEN];
+        if (((rn == mov && rm == vl) || (rn == vl && rm == mov))
+                && (rd == mov || rd == vl) && ra != mov && ra != vl
+                && m != 0
+                && rvm_rewrite(m, rd, ra, detail, sizeof(detail))) {
+            out->name = "MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL";
+            out->start_offset = state->rvm_offset;
+            out->insn_count = 3;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "%s", detail);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]),
+                "%s", state->rvm_disasm[0]);
+            snprintf(out->lines[1], sizeof(out->lines[1]),
+                "%s", state->rvm_disasm[1]);
+            snprintf(out->lines[2], sizeof(out->lines[2]),
+                "%s %s", insn->mnemonic, insn->op_str);
+            defer_dead_mov(state, out, rd == mov ? vl : mov);
+        }
+        return false;
+    }
+
+    // (2) Open or extend: a constant MOV or an RDVL. The second of
+    //     the two must be the other kind and another register; the
+    //     constant is kept small enough that the product cannot
+    //     overflow.
+    unsigned rd;
+    int64_t value = 0;
+    bool is_mov = rvm_mov_const(op, &rd, &value)
+        && value >= -0x100000000ll && value <= 0x100000000ll;
+    bool is_rdvl = (op & 0xFFFFF800u) == 0x04BF5000u;
+    if (is_rdvl) {
+        rd = op & 0x1Fu;
+    }
+    if ((!is_mov && !is_rdvl) || rd == 31) {
+        return false;
+    }
+    bool second = was_active
+        && (is_mov ? state->rvm_have_rdvl && !state->rvm_have_mov
+                     && rd != state->rvm_rdvl_reg
+                   : state->rvm_have_mov && !state->rvm_have_rdvl
+                     && rd != state->rvm_mov_reg);
+    if (!second) {
+        state->rvm_have_mov = false;
+        state->rvm_have_rdvl = false;
+        state->rvm_offset = offset;
+    }
+    if (is_mov) {
+        state->rvm_have_mov = true;
+        state->rvm_mov_reg = rd;
+        state->rvm_mov_value = value;
+    } else {
+        state->rvm_have_rdvl = true;
+        state->rvm_rdvl_reg = rd;
+        // imm6, signed, at bits 10:5.
+        state->rvm_rdvl_imm = (int)((op >> 5) & 0x3Fu)
+            - (((op >> 5) & 0x20u) ? 64 : 0);
+    }
+    snprintf(state->rvm_disasm[second ? 1 : 0], ARMLINT_FINDING_LINE_LEN,
+        "%s %s", insn->mnemonic, insn->op_str);
+    state->rvm_active = true;
+    return false;
+}
+
 // Three-same vector logic ops share one encoding class and differ
 // only in U (bit 29) and size (bits 23..22): AND/BIC/ORR/ORN at U = 0
 // and EOR/BSL/BIT/BIF at U = 1. Pinning both, plus Q = 1 for the 16B
@@ -31521,6 +31698,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_movprfx_self,
     check_ptest_redundant,
     check_ptest_fold,
+    check_rdvl_mul_fold,
     check_fsub_fabs_fold,
     check_sha3_fold,
     check_ldr_cvtf_fold,

@@ -6217,6 +6217,60 @@ there, so they would want the pool bit alone.
   and five patterns); different for all 6 `brkn` pairs, which a first
   draft matched.
 
+## MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL
+
+* A constant number of SVE vector lengths computed with a multiply,
+  where `rdvl` and `addvl` take the multiplier themselves:
+
+  ```
+  mov  x16, #20
+  rdvl x17, #1
+  madd x16, x16, x17, x1          ->  addvl x16, x1, #20
+
+  mov  x16, #100
+  rdvl x17, #1
+  mul  x16, x16, x17              ->  rdvl x16, #25 ; lsl x16, x16, #2
+  ```
+
+  The second is what VIXL emits for `SVEMemOperand(sp, 100,
+  SVE_MUL_VL)`, an offset outside the `[-8, 7]` of the addressing
+  form.
+* The `mov` is one `MOVZ` or `MOVN`, X or W form; it and the `rdvl`
+  come in either order, and the `mul` or `madd` (X form) takes them
+  as either operand. With `m` the constant times the `rdvl`'s own
+  multiplier:
+
+  | `m` | `mul` | `madd` onto `xn` |
+  |---|---|---|
+  | -32..31 | `rdvl xd, #m` | `addvl xd, xn, #m` |
+  | -64..62 | `rdvl xd, #a ; addvl xd, xd, #b` | `addvl xd, xn, #a ; addvl xd, xd, #b` |
+  | `a << s`, `a` in -32..31 | `rdvl xd, #a ; lsl xd, xd, #s` | `rdvl xd, #a ; add xd, xn, xd, lsl #s` |
+
+  Any other `m` (VIXL's 300, which is `75 << 2`) has no shorter form
+  and is not reported. The first row saves two instructions and the
+  others one, and each drops the multiply.
+* Soundness: `rdvl xd, #a` is `a` times the vector length in bytes,
+  and the product, the shift and the sums are all taken modulo 2^64
+  in both spellings. The rewrite writes neither the `mov`'s register
+  nor the `rdvl`'s, so:
+  * the destination must be one of the two, and the other must be
+    dead afterward, by the register-liveness scan;
+  * the `madd`'s addend must be neither;
+  * in the shifted `madd` form the destination must not be the
+    addend, which `rdvl xd` would overwrite before the `add` read it.
+* Not covered: `msub`, the 32-bit forms, a constant built by more
+  than one instruction, `cntb`/`cnth`/`cntw`/`cntd` in place of
+  `rdvl`, and the predicate-length shape VIXL follows the multiply
+  with (`add x16, x1, x16, asr #3`), whose `mul` is still reported
+  when its constant qualifies.
+* **Verification.** `test_rdvl_mul_fold` (22 word-level cases) and
+  `fixtures/rdvl_mul_fold.s`. Under QEMU 11.1 (2026-12-16), 1,232
+  sequences (constants -140..140 and 27 larger ones, both orders,
+  `mul` and `madd`, either destination, `rdvl` multipliers from -32
+  to 31) were given to armlint; the 690 rewrites it proposed were
+  assembled and run against their originals at vector lengths of 16,
+  64 and 256 bytes, with identical results.
+
 ## FMUL + FNEG foldable to FNMUL
 
 * `fmul d0, d1, d2 ; fneg d0, d0` instead of `fnmul d0, d1, d2`.

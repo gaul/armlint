@@ -1,0 +1,42 @@
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x0 <_main>: -> addvl x16, x1, #20 (3 instructions)
+  mov x16, #0x14
+  rdvl x17, #1
+  madd x16, x16, x17, x1
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x14 <_main+0x14>: -> rdvl x16, #-32 (3 instructions)
+  rdvl x17, #1
+  mov x16, #-0x20
+  mul x16, x17, x16
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x28 <_main+0x28>: -> rdvl x16, #31 ; addvl x16, x16, #19 (3 instructions)
+  mov x16, #0x32
+  rdvl x17, #1
+  mul x16, x16, x17
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x3c <_main+0x3c>: -> addvl x16, x1, #-32 ; addvl x16, x16, #-4 (3 instructions)
+  mov x16, #-0x24
+  rdvl x17, #1
+  madd x16, x16, x17, x1
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x50 <_main+0x50>: -> rdvl x16, #25 ; lsl x16, x16, #2 (3 instructions)
+  mov x16, #0x64
+  rdvl x17, #1
+  mul x16, x16, x17
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x6c <_main+0x6c>: -> rdvl x16, #31 ; add x16, x1, x16, lsl #4 (3 instructions)
+  mov x16, #0x1f0
+  rdvl x17, #1
+  madd x16, x16, x17, x1
+
+MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL at offset: 0x80 <_main+0x80>: -> addvl x16, x2, #20 (3 instructions)
+  mov w16, #0xa
+  rdvl x17, #2
+  madd x16, x17, x16, x2
+
+Optimization opportunities by type:
+       7  MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL
+
+Optimization opportunities by function:
+       7  _main
+
+7 optimization opportunities in 65 instructions

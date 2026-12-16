@@ -2393,6 +2393,24 @@ bool check_ptest_redundant(armlint_state *state, const cs_insn *insn,
 bool check_ptest_fold(armlint_state *state, const cs_insn *insn,
                       size_t offset, armlint_finding *out);
 
+// A constant multiplied by the SVE vector length the long way:
+//   mov x16, #20 ; rdvl x17, #1 ; madd x16, x16, x17, x1
+//     -> addvl x16, x1, #20
+//   mov x16, #100 ; rdvl x17, #1 ; mul x16, x16, x17
+//     -> rdvl x16, #25 ; lsl x16, x16, #2
+// The MOV (one MOVZ or MOVN) and the RDVL come in either order and
+// the MUL or MADD takes them as either operand. With m the constant
+// times the RDVL's own multiplier: m in -32..31 is one RDVL, or one
+// ADDVL onto the MADD's addend; m in -64..62 is two (RDVL or ADDVL,
+// then ADDVL); m a power-of-two multiple of -32..31 is RDVL and LSL,
+// or RDVL and a shifted ADD of the addend, the destination then
+// being another register than the addend. Other constants are left.
+// The destination must be the MOV's or the RDVL's register, the
+// addend neither, and the other of the two dead afterward. Reported
+// as "MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL".
+bool check_rdvl_mul_fold(armlint_state *state, const cs_insn *insn,
+                         size_t offset, armlint_finding *out);
+
 // Detect a scalar FSUB (S or D) immediately followed by an FABS of
 // its destination; the pair is a single FABD:
 //   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2

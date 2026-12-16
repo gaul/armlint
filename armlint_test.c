@@ -16978,6 +16978,89 @@ static void test_add_sve_ld1_fold(void)
     }
 }
 
+static void test_rdvl_mul_fold(void)
+{
+    static const char *const kName =
+        "MOV + RDVL + MUL/MADD foldable to RDVL/ADDVL";
+    const struct {
+        uint32_t words[5];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // mov x16, #20 ; rdvl x17, #1 ; madd x16, x16, x17, x1 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b110610u, 0xd2800011u }, 4, 1,
+          "-> addvl x16, x1, #20" },
+        // mov x16, #20 ; rdvl x17, #1 ; madd x16, x16, x17, x1
+        { { 0xd2800290u, 0x04bf5031u, 0x9b110610u }, 3, 0,
+          NULL },
+        // mov x16, #-32 ; rdvl x17, #1 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0x928003f0u, 0x04bf5031u, 0x9b117e10u, 0xd2800011u }, 4, 1,
+          "-> rdvl x16, #-32" },
+        // rdvl x17, #1 ; mov x16, #31 ; mul x16, x17, x16 ; mov x17, #0
+        { { 0x04bf5031u, 0xd28003f0u, 0x9b107e30u, 0xd2800011u }, 4, 1,
+          "-> rdvl x16, #31" },
+        // mov x16, #50 ; rdvl x17, #1 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0xd2800650u, 0x04bf5031u, 0x9b117e10u, 0xd2800011u }, 4, 1,
+          "-> rdvl x16, #31 ; addvl x16, x16, #19" },
+        // mov x16, #-36 ; rdvl x17, #1 ; madd x16, x16, x17, x1 ; mov x17, #0
+        { { 0x92800470u, 0x04bf5031u, 0x9b110610u, 0xd2800011u }, 4, 1,
+          "-> addvl x16, x1, #-32 ; addvl x16, x16, #-4" },
+        // mov x16, #100 ; rdvl x17, #1 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0xd2800c90u, 0x04bf5031u, 0x9b117e10u, 0xd2800011u }, 4, 1,
+          "-> rdvl x16, #25 ; lsl x16, x16, #2" },
+        // mov x16, #496 ; rdvl x17, #1 ; madd x16, x16, x17, x1 ; mov x17, #0
+        { { 0xd2803e10u, 0x04bf5031u, 0x9b110610u, 0xd2800011u }, 4, 1,
+          "-> rdvl x16, #31 ; add x16, x1, x16, lsl #4" },
+        // mov w16, #10 ; rdvl x17, #2 ; madd x16, x17, x16, x2 ; mov x17, #0
+        { { 0x52800150u, 0x04bf5051u, 0x9b100a30u, 0xd2800011u }, 4, 1,
+          "-> addvl x16, x2, #20" },
+        // mov x16, #20 ; rdvl x17, #1 ; madd x17, x16, x17, x1 ; mov x16, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b110611u, 0xd2800010u }, 4, 1,
+          "-> addvl x17, x1, #20" },
+        // mov x16, #300 ; rdvl x17, #1 ; madd x16, x16, x17, x1 ; mov x17, #0
+        { { 0xd2802590u, 0x04bf5031u, 0x9b110610u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #75 ; rdvl x17, #1 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0xd2800970u, 0x04bf5031u, 0x9b117e10u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #496 ; rdvl x17, #1 ; madd x16, x16, x17, x16 ; mov x17, #0
+        { { 0xd2803e10u, 0x04bf5031u, 0x9b114210u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; madd x16, x16, x17, x17 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b114610u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; madd x3, x16, x17, x1 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b110603u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; mul x16, x16, x17 ; add x0, x17, #1 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b117e10u, 0x91000620u, 0xd2800011u }, 5, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; mul w16, w16, w17 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x1b117e10u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; msub x16, x16, x17, x1 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b118610u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; nop ; mul x16, x16, x17
+        { { 0xd2800290u, 0x04bf5031u, 0xd503201fu, 0x9b117e10u }, 4, 0,
+          NULL },
+        // mov x16, #0 ; rdvl x17, #1 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0xd2800010u, 0x04bf5031u, 0x9b117e10u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; cntb x17 ; mul x16, x16, x17 ; mov x17, #0
+        { { 0xd2800290u, 0x0420e3f1u, 0x9b117e10u, 0xd2800011u }, 4, 0,
+          NULL },
+        // mov x16, #20 ; rdvl x17, #1 ; mul x16, x16, x16 ; mov x17, #0
+        { { 0xd2800290u, 0x04bf5031u, 0x9b107e10u, 0xd2800011u }, 4, 0,
+          NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("rdvl_mul_fold", i, kName, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_index_ldr_fold_kinds(void)
 {
     // The producers beyond SXTW, FP/SIMD accesses, and the
@@ -27090,6 +27173,7 @@ int main(void)
     test_sxtw_ldr_fold();
     test_index_ldr_fold_kinds();
     test_add_sve_ld1_fold();
+    test_rdvl_mul_fold();
     test_load_narrow();
     test_extend_cmp_zext_fold();
     test_lsl_fold_compare();
