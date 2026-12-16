@@ -3518,6 +3518,19 @@ bool check_extend_add_sub_fold(armlint_state *state, const cs_insn *insn,
 // addressing form means SP -- the semantic mismatch would make
 // the rewrite incorrect. Rm = 31 (XZR) in the ADD makes the ADD a
 // MOV-and-rename, an unusual pattern excluded for cleanliness.
+//
+// An SVE contiguous load or store at the sum folds likewise:
+//   add x16, x1, x2, lsl #3 ; ld1d z0.d, p0/z, [x16]
+//     -> ld1d z0.d, p0/z, [x1, x2, lsl #3]
+// for LD1B/H/W/D, LD1SB/SH/SW and ST1B/H/W/D in the scalar plus
+// immediate form at offset zero. The scalar plus scalar form always
+// scales the index by the size of the element in memory, so the
+// ADD's shift must be exactly that (none for bytes), and it takes a
+// 64-bit index only, so a word-extending ADD does not fold. The
+// access writes no general register and always defers through the
+// liveness scan. Reported as "ADD + SVE LD1 foldable to
+// scalar-plus-scalar LD1" and "ADD + SVE ST1 foldable to
+// scalar-plus-scalar ST1".
 bool check_add_ldr_register_offset(armlint_state *state,
                                    const cs_insn *insn,
                                    size_t offset, armlint_finding *out);

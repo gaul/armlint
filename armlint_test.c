@@ -16892,6 +16892,92 @@ static void test_sxtw_ldr_fold(void)
     assert(run_x0_dead(code, 12) == 0);
 }
 
+// The SVE consumers of check_add_ldr_register_offset: a contiguous
+// LD1 or ST1 at the ADD's sum takes the scalar plus scalar form.
+static void test_add_sve_ld1_fold(void)
+{
+    static const char *const L =
+        "ADD + SVE LD1 foldable to scalar-plus-scalar LD1";
+    static const char *const S =
+        "ADD + SVE ST1 foldable to scalar-plus-scalar ST1";
+    const struct {
+        const char *name;
+        uint32_t words[4];
+        size_t n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // add x16, x1, x16 ; ld1b z0.b, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b100030u, 0xa400a200u, 0xd2800010u }, 3, 1,
+          "-> ld1b {z0.b}, p0/z, [x1, x16]" },
+        // add x16, x1, x16 ; ld1b z0.b, p0/z, [x16]
+        { L, { 0x8b100030u, 0xa400a200u }, 2, 0,
+          NULL },
+        // add x16, x1, x2, lsl #3 ; ld1d z0.d, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020c30u, 0xa5e0a200u, 0xd2800010u }, 3, 1,
+          "-> ld1d {z0.d}, p0/z, [x1, x2, lsl #3]" },
+        // add x16, sp, x2, lsl #1 ; ld1sh z0.d, p3/z, [x16] ; mov x16, #0
+        { L, { 0x8b2267f0u, 0xa500ae00u, 0xd2800010u }, 3, 1,
+          "-> ld1sh {z0.d}, p3/z, [sp, x2, lsl #1]" },
+        // add x16, x1, x2, lsl #2 ; ld1sw z0.d, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020830u, 0xa480a200u, 0xd2800010u }, 3, 1,
+          "-> ld1sw {z0.d}, p0/z, [x1, x2, lsl #2]" },
+        // add x16, x1, x2 ; ld1sb z0.h, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa5c0a200u, 0xd2800010u }, 3, 1,
+          "-> ld1sb {z0.h}, p0/z, [x1, x2]" },
+        // add x16, x1, x2, lsl #2 ; st1w z1.s, p0, [x16] ; mov x16, #0
+        { S, { 0x8b020830u, 0xe540e201u, 0xd2800010u }, 3, 1,
+          "-> st1w {z1.s}, p0, [x1, x2, lsl #2]" },
+        // add x16, x1, x2 ; st1b z1.d, p7, [x16] ; mov x16, #0
+        { S, { 0x8b020030u, 0xe460fe01u, 0xd2800010u }, 3, 1,
+          "-> st1b {z1.d}, p7, [x1, x2]" },
+        // add x16, x1, x2, lsl #3 ; st1d z1.d, p0, [x16] ; mov x16, #0
+        { S, { 0x8b020c30u, 0xe5e0e201u, 0xd2800010u }, 3, 1,
+          "-> st1d {z1.d}, p0, [x1, x2, lsl #3]" },
+        // add x16, x1, x2 ; ld1d z0.d, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa5e0a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2, lsl #3 ; ld1b z0.b, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020c30u, 0xa400a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2, lsl #1 ; ld1w z0.s, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020430u, 0xa540a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2 ; ld1b z0.b, p0/z, [x16, #1, mul vl] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa401a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2 ; ld1b z0.b, p0/z, [x17] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa400a220u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, w2, uxtw ; ld1b z0.b, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b224030u, 0xa400a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2 ; ld1b z0.b, p0/z, [x16] ; add x0, x16, #1 ; mov x16, #0
+        { L, { 0x8b020030u, 0xa400a200u, 0x91000600u, 0xd2800010u }, 4, 0,
+          NULL },
+        // add x16, x1, x2 ; ld1b z0.b, p0/z, [x16] ; ld1b z1.b, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa400a200u, 0xa400a201u, 0xd2800010u }, 4, 0,
+          NULL },
+        // add x16, x1, x2 ; ldnf1b z0.b, p0/z, [x16] ; mov x16, #0
+        { L, { 0x8b020030u, 0xa410a200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2 ; ldr z0, [x16] ; mov x16, #0
+        { L, { 0x8b020030u, 0x85804200u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2 ; st1b z1.b, p0, [x16, #-1, mul vl] ; mov x16, #0
+        { S, { 0x8b020030u, 0xe40fe201u, 0xd2800010u }, 3, 0,
+          NULL },
+        // add x16, x1, x2, lsl #3 ; str z1, [x16] ; mov x16, #0
+        { S, { 0x8b020c30u, 0xe5804201u, 0xd2800010u }, 3, 0,
+          NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("add_sve_ld1_fold", i, cases[i].name,
+                        cases[i].words, cases[i].n, cases[i].expect,
+                        cases[i].detail);
+    }
+}
+
 static void test_index_ldr_fold_kinds(void)
 {
     // The producers beyond SXTW, FP/SIMD accesses, and the
@@ -27003,6 +27089,7 @@ int main(void)
     test_add_ldr_register_offset();
     test_sxtw_ldr_fold();
     test_index_ldr_fold_kinds();
+    test_add_sve_ld1_fold();
     test_load_narrow();
     test_extend_cmp_zext_fold();
     test_lsl_fold_compare();

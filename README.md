@@ -161,6 +161,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`add #1` + `csel`](analyses.md#add-1--csel-foldable-to-csinc) | `csinc` (inverted cond for the then slot) |
 | [`mvn` + `and`/`orr`/`eor`/`ands`](analyses.md#mvn--andorreor-foldable-to-bicorneon) | `bic`/`orn`/`eon`/`bics` |
 | [`add` (shifted or `uxtw`/`sxtw`) + `ldr`/`str [xt]`](analyses.md#add--ldr-foldable-to-register-offset-ldr) | `ldr`/`str [xn, xm{, lsl #s}]` (or `wm, uxtw`/`sxtw {#s}`) |
+| [`add x16, x1, x2, lsl #3` + SVE `ld1d`/`st1d` at `[x16]`](analyses.md#add--sve-ld1-foldable-to-scalar-plus-scalar-ld1) | `ld1d z0.d, p0/z, [x1, x2, lsl #3]`: the scalar plus scalar form |
 | [`sxtw` + `ldr`/`str [xn, xt]`](analyses.md#sxtw--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, ws, sxtw {#s}]` |
 | [`mov wt, ws`/`ubfx xt, xs, #0, #32` + `ldr`/`str [xn, xt]`](analyses.md#zero-extend--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, ws, uxtw {#s}]` |
 | [`lsl`/`ubfiz`/`sbfiz` + `ldr`/`str [xn, xt]`](analyses.md#index-shift--register-offset-ldr-foldable-into-the-load) | `ldr`/`str [xn, xs, lsl #s]` (or `ws, uxtw`/`sxtw #s`) |

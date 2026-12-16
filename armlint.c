@@ -25362,6 +25362,34 @@ static bool decode_sub_imm_x(uint32_t op,
     return true;
 }
 
+// An SVE contiguous load or store in the scalar plus immediate form
+// with a zero offset: LD1B/LD1H/LD1W/LD1D and the sign-extending
+// LD1SB/LD1SH/LD1SW, or ST1B/ST1H/ST1W/ST1D, at [Xn|SP]. Sets the
+// log2 of the element size in memory.
+static bool sve_contiguous_at_base(uint32_t op, unsigned *msz, bool *store)
+{
+    if ((op & 0xFE1FE000u) == 0xA400A000u) {
+        // dtype, bits 24:21: the memory size is its top two bits but
+        // for the sign-extending loads.
+        static const uint8_t ld_msz[16] = {
+            0, 0, 0, 0,     // ld1b to B, H, S, D
+            2, 1, 1, 1,     // ld1sw; ld1h to H, S, D
+            1, 1, 2, 2,     // ld1sh to D, S; ld1w to S, D
+            0, 0, 0, 3,     // ld1sb to D, S, H; ld1d
+        };
+        *msz = ld_msz[(op >> 21) & 0xFu];
+        *store = false;
+        return true;
+    }
+    if ((op & 0xFE1FE000u) == 0xE400E000u) {
+        *msz = (op >> 23) & 0x3u;
+        *store = true;
+        // The elements are no narrower than what is stored.
+        return ((op >> 21) & 0x3u) >= *msz;
+    }
+    return false;
+}
+
 bool check_add_ldr_register_offset(armlint_state *state,
                                    const cs_insn *insn,
                                    size_t offset,
@@ -25457,6 +25485,47 @@ bool check_add_ldr_register_offset(armlint_state *state,
                     defer_dead_mov(state, out, state->add_pending_rd);
                 }
             }
+        }
+        // An SVE contiguous LD1 or ST1 at [Xn] (the scalar plus
+        // immediate form, #0, MUL VL) has a scalar plus scalar form
+        // whose index is always scaled by the size of the element in
+        // memory, so the ADD's shift must be exactly that. It writes
+        // no general register, so the address register is proven
+        // dead by the forward scan.
+        unsigned sve_msz;
+        bool sve_store;
+        const char *bracket = strchr(insn->op_str, '[');
+        if (!matched && state->add_pending_ext == 0 && bracket != NULL
+                && sve_contiguous_at_base(op, &sve_msz, &sve_store)
+                && ((op >> 5) & 0x1Fu) == state->add_pending_rd
+                && sve_msz == state->add_pending_shift) {
+            out->name = sve_store
+                ? "ADD + SVE ST1 foldable to scalar-plus-scalar ST1"
+                : "ADD + SVE LD1 foldable to scalar-plus-scalar LD1";
+            out->start_offset = state->add_pending_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            char base_buf[8];
+            format_base_reg(base_buf, sizeof(base_buf),
+                state->add_pending_rn);
+            char index_buf[24];
+            if (sve_msz == 0) {
+                snprintf(index_buf, sizeof(index_buf), "x%u",
+                    state->add_pending_rm);
+            } else {
+                snprintf(index_buf, sizeof(index_buf), "x%u, lsl #%u",
+                    state->add_pending_rm, sve_msz);
+            }
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %s %.*s[%s, %s]", insn->mnemonic,
+                (int)(bracket - insn->op_str), insn->op_str,
+                base_buf, index_buf);
+            finding_rewrite_tail(out);
+            snprintf(out->lines[0], sizeof(out->lines[0]),
+                "%s", state->add_pending_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]),
+                "%s %s", insn->mnemonic, insn->op_str);
+            defer_dead_mov(state, out, state->add_pending_rd);
         }
         // Strict adjacency: clear regardless of match.
         state->add_pending = false;

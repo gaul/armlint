@@ -7013,6 +7013,51 @@ there, so they would want the pool bit alone.
   are right to stay: the address is used again, or a branch lands on
   the load from a path that computed the address another way.
 
+## ADD + SVE LD1 foldable to scalar-plus-scalar LD1
+
+* The [register-offset fold](#add--ldr-foldable-to-register-offset-ldr)
+  for SVE's contiguous loads and stores, whose scalar plus scalar
+  form takes the base and the index itself:
+
+  ```
+  mov  x16, #0x1234
+  add  x16, x1, x16
+  ld1b z0.b, p0/z, [x16]          ->  ld1b z0.b, p0/z, [x1, x16]
+
+  add  x16, x1, x2, lsl #3
+  ld1d z0.d, p0/z, [x16]          ->  ld1d z0.d, p0/z, [x1, x2, lsl #3]
+  ```
+
+  The first is what VIXL's `Ld1b(z0.VnB(), p0.Zeroing(),
+  SVEMemOperand(x1, 0x1234))` emits. Stores are reported as "ADD +
+  SVE ST1 foldable to scalar-plus-scalar ST1".
+* Matched: `ld1b`, `ld1h`, `ld1w`, `ld1d`, `ld1sb`, `ld1sh`, `ld1sw`
+  and `st1b`, `st1h`, `st1w`, `st1d` at `[xt]`, the scalar plus
+  immediate form with a zero offset, `xt` the ADD's destination.
+* Shift constraint: the scalar plus scalar form always scales the
+  index by the size of the element in memory -- not at all for
+  `ld1b`/`ld1sb`/`st1b`, `lsl #1` for the halfword forms, `#2` for
+  words, `#3` for doublewords -- so the ADD's shift must be exactly
+  that. Unlike a scalar `ldr`, a wider access has no unscaled index.
+  The index is a 64-bit register: a `uxtw` or `sxtw` ADD does not
+  fold. An SP base does, through the `UXTX` spelling of the ADD.
+* Soundness: the access reads the same address and writes no general
+  register, so the ADD's destination holds the sum afterward where
+  the rewrite leaves it unwritten. The finding defers through the
+  register-liveness scan until that register is overwritten unread;
+  the scan takes an SVE instruction that names it (an address, a
+  `whilelo`, an `index`, an `incb`) as a read.
+* Not matched: the non-temporal `ldnt1*`/`stnt1*` (which also have
+  the form), and `ldnf1*`, `ld1r*` and `ldr`/`str` of a Z or P
+  register (which do not).
+* **Verification.** `test_add_sve_ld1_fold` (21 word-level cases) and
+  `fixtures/add_sve_ld1_scalar.s`. Under QEMU 11.1 (`-cpu max`,
+  2026-12-16), each pair and its fold were run from 4,000 random
+  states and the vector loaded or the memory stored compared:
+  identical for all 84 pairs (every load and store above at each of
+  its element sizes, with an `x` and an SP base), and different for
+  all 30 that pair a wider access with an unshifted ADD.
+
 ## SXTW + register-offset LDR foldable into the load
 
 * The extend analogue of the check above: where that absorbs an `ADD`
