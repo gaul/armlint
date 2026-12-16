@@ -14984,6 +14984,81 @@ static void test_ptest_redundant(void)
     }
 }
 
+static void test_ptest_fold(void)
+{
+    static const char *const kName =
+        "predicate operation + PTEST foldable to the flag-setting form";
+    static const pair_case cases[] = {
+        { 0x25034041u, 0x2550c020u, 1 },
+            // and p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25034051u, 0x2550c020u, 1 },
+            // bic p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25034241u, 0x2550c020u, 1 },
+            // eor p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25834251u, 0x2550c020u, 1 },
+            // nand p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25834241u, 0x2550c020u, 1 },
+            // nor p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25834051u, 0x2550c020u, 1 },
+            // orn p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25834041u, 0x2550c020u, 1 },
+            // orr p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x258e7dacu, 0x2550fd80u, 1 },
+            // orr p12.b, p15/z, p13.b, p14.b ; ptest p15, p12.b
+        { 0x25104041u, 0x2550c020u, 1 },
+            // brka p1.b, p0/z, p2.b ; ptest p0, p1.b
+        { 0x25904041u, 0x2550c020u, 1 },
+            // brkb p1.b, p0/z, p2.b ; ptest p0, p1.b
+        { 0x2503c041u, 0x2550c020u, 1 },
+            // brkpa p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x2503c051u, 0x2550c020u, 1 },
+            // brkpb p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x2518f001u, 0x2550c020u, 1 },
+            // rdffr p1.b, p0/z ; ptest p0, p1.b
+        { 0x2518e3e1u, 0x2550c420u, 1 },
+            // ptrue p1.b ; ptest p1, p1.b
+        { 0x2558e101u, 0x2550c420u, 1 },
+            // ptrue p1.h, vl8 ; ptest p1, p1.b
+        { 0x2598e001u, 0x2550c420u, 1 },
+            // ptrue p1.s, pow2 ; ptest p1, p1.b
+        { 0x25d8e3c1u, 0x2550c420u, 1 },
+            // ptrue p1.d, mul3 ; ptest p1, p1.b
+        { 0x25d8e1c1u, 0x2550c420u, 1 },
+            // ptrue p1.d, #14 ; ptest p1, p1.b
+        { 0x25034041u, 0x2550c820u, 0 },
+            // and p1.b, p0/z, p2.b, p3.b ; ptest p2, p1.b
+        { 0x25034041u, 0x2550c060u, 0 },
+            // and p1.b, p0/z, p2.b, p3.b ; ptest p0, p3.b
+        { 0x25034040u, 0x2550c000u, 0 },
+            // and p0.b, p0/z, p2.b, p3.b ; ptest p0, p0.b
+        { 0x25034251u, 0x2550c020u, 0 },
+            // sel p1.b, p0, p2.b, p3.b ; ptest p0, p1.b
+        { 0x25104051u, 0x2550c020u, 0 },
+            // brka p1.b, p0/m, p2.b ; ptest p0, p1.b
+        { 0x25184041u, 0x2550c020u, 0 },
+            // brkn p1.b, p0/z, p2.b, p1.b ; ptest p0, p1.b
+        { 0x2519f001u, 0x2550c020u, 0 },
+            // rdffr p1.b ; ptest p0, p1.b
+        { 0x2518e3e1u, 0x2550c020u, 0 },
+            // ptrue p1.b ; ptest p0, p1.b
+        { 0x25434041u, 0x2550c020u, 0 },
+            // ands p1.b, p0/z, p2.b, p3.b ; ptest p0, p1.b
+        { 0x2518e401u, 0x2550c420u, 0 },
+            // pfalse p1.b ; ptest p1, p1.b
+    };
+    run_pair_cases(cases, sizeof(cases) / sizeof(cases[0]), kName);
+
+    // Strict adjacency: and ; nop ; ptest.
+    {
+        uint8_t code[16];
+        write_le32(&code[0], 0x25034041u);
+        write_le32(&code[4], 0xd503201fu);
+        write_le32(&code[8], 0x2550c020u);
+        write_le32(&code[12], 0xd65f03c0u);
+        assert(run_named_check(code, 16, kName) == 0);
+    }
+}
+
 static void test_fmul_fneg_fold(void)
 {
     uint8_t code[12];
@@ -26895,6 +26970,7 @@ int main(void)
     test_fmul_fneg_fold();
     test_movprfx_self();
     test_ptest_redundant();
+    test_ptest_fold();
     test_fsub_fabs_fold();
     test_ldr_cvtf_fold();
     test_mov_fmov_imm_fold();

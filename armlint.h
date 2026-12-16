@@ -2379,6 +2379,20 @@ bool check_movprfx_self(armlint_state *state, const cs_insn *insn,
 bool check_ptest_redundant(armlint_state *state, const cs_insn *insn,
                            size_t offset, armlint_finding *out);
 
+// An SVE predicate instruction and a `ptest pg, pd.b` of its result
+// under its governing predicate, where the instruction has a
+// flag-setting form that ends with that test: `and p1.b, p0/z, p2.b,
+// p3.b ; ptest p0, p1.b` is `ands p1.b, p0/z, p2.b, p3.b`. Matched:
+// AND, BIC, EOR, NAND, NOR, ORN, ORR, zeroing BRKA and BRKB, BRKPA,
+// BRKPB and the predicated RDFFR, and PTRUE at any element size
+// before `ptest pd, pd.b` (PTRUES). Not matched: an instruction that
+// overwrote its governing predicate, SEL and merging BRKA/BRKB, which
+// have no such form, and BRKN, whose BRKNS tests under an all-true
+// predicate. Reported as "predicate operation + PTEST foldable to the
+// flag-setting form".
+bool check_ptest_fold(armlint_state *state, const cs_insn *insn,
+                      size_t offset, armlint_finding *out);
+
 // Detect a scalar FSUB (S or D) immediately followed by an FABS of
 // its destination; the pair is a single FABD:
 //   fsub d0, d1, d2 ; fabs d0, d0 -> fabd d0, d1, d2

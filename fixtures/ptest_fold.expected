@@ -1,0 +1,39 @@
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x0 <_main>: -> ands p1.b, p0/z, p2.b, p3.b (2 instructions)
+  and p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0xc <_main+0xc>: -> nands p1.b, p0/z, p2.b, p3.b (2 instructions)
+  nand p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x18 <_main+0x18>: -> orrs p12.b, p15/z, p13.b, p14.b (2 instructions)
+  orr p12.b, p15/z, p13.b, p14.b
+  ptest p15, p12.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x24 <_main+0x24>: -> brkbs p1.b, p0/z, p2.b (2 instructions)
+  brkb p1.b, p0/z, p2.b
+  ptest p0, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x30 <_main+0x30>: -> brkpas p1.b, p0/z, p2.b, p3.b (2 instructions)
+  brkpa p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x3c <_main+0x3c>: -> rdffrs p1.b, p0/z (2 instructions)
+  rdffr p1.b, p0/z
+  ptest p0, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x48 <_main+0x48>: -> ptrues p1.b (2 instructions)
+  ptrue p1.b
+  ptest p1, p1.b
+
+predicate operation + PTEST foldable to the flag-setting form at offset: 0x54 <_main+0x54>: -> ptrues p1.h, vl8 (2 instructions)
+  ptrue p1.h, vl8
+  ptest p1, p1.b
+
+Optimization opportunities by type:
+       8  predicate operation + PTEST foldable to the flag-setting form
+
+Optimization opportunities by function:
+       8  _main
+
+8 optimization opportunities in 54 instructions

@@ -6175,6 +6175,48 @@ there, so they would want the pool bit alone.
   draft matched), all 18 wider `pnext` and 394 of the 480 wider
   `cmp<cc>`.
 
+## predicate operation + PTEST foldable to the flag-setting form
+
+* An SVE predicate instruction followed by a `ptest` of its result
+  under its governing predicate, where the instruction has a form
+  that sets the flags by that test itself:
+
+  ```
+  and   p1.b, p0/z, p2.b, p3.b
+  ptest p0, p1.b                  ->  ands p1.b, p0/z, p2.b, p3.b
+
+  ptrue p1.h, vl8
+  ptest p1, p1.b                  ->  ptrues p1.h, vl8
+  ```
+
+  The companion of the
+  [redundant PTEST](#redundant-ptest-after-a-flag-setting-predicate-operation),
+  where the first instruction is already that form.
+* Matched: `and`, `bic`, `eor`, `nand`, `nor`, `orn`, `orr`, the
+  zeroing `brka` and `brkb`, `brkpa`, `brkpb` and the predicated
+  `rdffr`, each before `ptest pg, pd.b` with its own `pg` and `pd`;
+  and `ptrue` at any element size before `ptest pd, pd.b`, since
+  `ptrues` tests its result under itself.
+* Not matched:
+  * An instruction that overwrote its governing predicate (`and p0.b,
+    p0/z, ...`): the `ptest` tests under the new `p0`, the
+    flag-setting form under the old.
+  * `sel`, the merging `brka`/`brkb` and the unpredicated `rdffr`,
+    which have no flag-setting form.
+  * `brkn`: `brkns` tests under an all-true predicate, not `pg`.
+  * The compares, `pfirst`, `pnext` and `while<cc>`, which set the
+    flags in their only form.
+* Soundness: the two instructions are adjacent; the pair writes `pd`
+  and NZCV, and the flag-setting form writes the same `pd` and the
+  same NZCV. No liveness is needed.
+* **Verification.** `test_ptest_fold` (29 word-level cases) and
+  `fixtures/ptest_fold.s`. Under QEMU 11.1 (`-cpu max`, 2026-12-16),
+  each pair and its fold were run from 4,000 random predicate and
+  NZCV states and the flags and predicates compared: identical for
+  all 192 pairs of the matched forms (`ptrue` at four element sizes
+  and five patterns); different for all 6 `brkn` pairs, which a first
+  draft matched.
+
 ## FMUL + FNEG foldable to FNMUL
 
 * `fmul d0, d1, d2 ; fneg d0, d0` instead of `fnmul d0, d1, d2`.

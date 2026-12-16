@@ -1951,6 +1951,16 @@ struct armlint_state {
     size_t ptr_offset;
     char ptr_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending SVE predicate instruction that has a flag-setting form,
+    // awaiting an adjacent PTEST of its result under its governing
+    // predicate (check_ptest_fold). pts_text is that form.
+    bool pts_active;
+    unsigned pts_pg;
+    unsigned pts_pd;
+    size_t pts_offset;
+    char pts_text[ARMLINT_FINDING_LINE_LEN];
+    char pts_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending scalar FSUB (S or D) awaiting an adjacent FABS of its
     // destination (check_fsub_fabs_fold): the pair is FABD, whose
     // pseudocode applies FPAbs to the FPSub result. fab_type is the
@@ -3412,6 +3422,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->fmn_active = false;
     state->mpx_active = false;
     state->ptr_active = false;
+    state->pts_active = false;
     state->s3_active = false;
     state->fab_active = false;
     state->asc_active = false;
@@ -20816,6 +20827,126 @@ bool check_ptest_redundant(armlint_state *state, const cs_insn *insn,
     return produced;
 }
 
+// Whether the word is an SVE predicate instruction with a
+// flag-setting twin that differs only in also setting NZCV to
+// PredTest(pg, pd): the zeroing predicate logicals, BRKA/BRKB
+// (zeroing; the merging form has no twin), BRKPA/BRKPB, the
+// predicated RDFFR, and PTRUE, whose twin tests the result under
+// itself. Writes the twin to text. SEL has none, and BRKN's tests
+// under an all-true predicate.
+static bool sve_ptest_s_form(uint32_t op, unsigned *pg, unsigned *pd,
+                             char *text, size_t cap)
+{
+    unsigned d = op & 0xFu;
+    unsigned g = (op >> 10) & 0xFu;
+    unsigned n = (op >> 5) & 0xFu;
+    unsigned m = (op >> 16) & 0xFu;
+    *pd = d;
+    *pg = g;
+    if ((op & 0xFF70C000u) == 0x25004000u) {
+        static const char *const names[8] = {
+            "ands", "bics", "eors", NULL, "orrs", "orns", "nors", "nands",
+        };
+        const char *name = names[((op >> 21) & 4u) | ((op >> 8) & 2u)
+            | ((op >> 4) & 1u)];
+        if (name == NULL) {
+            return false;
+        }
+        snprintf(text, cap, "%s p%u.b, p%u/z, p%u.b, p%u.b",
+            name, d, g, n, m);
+        return true;
+    }
+    if ((op & 0xFF7FC210u) == 0x25104000u) {
+        snprintf(text, cap, "%s p%u.b, p%u/z, p%u.b",
+            (op & 0x00800000u) ? "brkbs" : "brkas", d, g, n);
+        return true;
+    }
+    if ((op & 0xFFF0C200u) == 0x2500C000u) {
+        snprintf(text, cap, "%s p%u.b, p%u/z, p%u.b, p%u.b",
+            (op & 0x10u) ? "brkpbs" : "brkpas", d, g, n, m);
+        return true;
+    }
+    if ((op & 0xFFFFFE10u) == 0x2518F000u) {
+        *pg = n;
+        snprintf(text, cap, "rdffrs p%u.b, p%u/z", d, n);
+        return true;
+    }
+    if ((op & 0xFF3FFC10u) == 0x2518E000u) {
+        static const char *const patterns[32] = {
+            [0] = "pow2", [1] = "vl1", [2] = "vl2", [3] = "vl3",
+            [4] = "vl4", [5] = "vl5", [6] = "vl6", [7] = "vl7",
+            [8] = "vl8", [9] = "vl16", [10] = "vl32", [11] = "vl64",
+            [12] = "vl128", [13] = "vl256", [29] = "mul4", [30] = "mul3",
+        };
+        unsigned pattern = (op >> 5) & 0x1Fu;
+        char t = "bhsd"[(op >> 22) & 0x3u];
+        *pg = d;
+        if (pattern == 31) {
+            snprintf(text, cap, "ptrues p%u.%c", d, t);
+        } else if (patterns[pattern] != NULL) {
+            snprintf(text, cap, "ptrues p%u.%c, %s", d, t,
+                patterns[pattern]);
+        } else {
+            snprintf(text, cap, "ptrues p%u.%c, #%u", d, t, pattern);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool check_ptest_fold(armlint_state *state, const cs_insn *insn,
+                      size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4) {
+        state->pts_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+    unsigned pg;
+    unsigned pd;
+
+    // (1) Close: a PTEST of the pending instruction's result under
+    //     its governing predicate is the test its flag-setting form
+    //     ends with. The pair writes pd and NZCV and so does the one
+    //     instruction, so no liveness is needed.
+    if (state->pts_active && sve_ptest(op, &pg, &pd)
+            && pg == state->pts_pg && pd == state->pts_pd) {
+        out->name = "predicate operation + PTEST foldable to the "
+            "flag-setting form";
+        out->start_offset = state->pts_offset;
+        out->insn_count = 2;
+        clear_finding_strings(out);
+        snprintf(out->detail, sizeof(out->detail), "-> %s",
+            state->pts_text);
+        finding_rewrite_tail(out);
+        snprintf(out->lines[0], sizeof(out->lines[0]),
+            "%s", state->pts_disasm);
+        snprintf(out->lines[1], sizeof(out->lines[1]),
+            "%s %s", insn->mnemonic, insn->op_str);
+        produced = true;
+    }
+    // Strict adjacency: clear regardless of match.
+    state->pts_active = false;
+
+    // (2) Open. An instruction that overwrote its own governing
+    //     predicate would be tested under the new value by the PTEST
+    //     and under the old one by its flag-setting form; PTRUE,
+    //     tested under its result either way, is exempt.
+    char text[ARMLINT_FINDING_LINE_LEN];
+    if (sve_ptest_s_form(op, &pg, &pd, text, sizeof(text))
+            && (pg != pd || (op & 0xFF3FFC10u) == 0x2518E000u)) {
+        state->pts_active = true;
+        state->pts_pg = pg;
+        state->pts_pd = pd;
+        state->pts_offset = offset;
+        snprintf(state->pts_text, sizeof(state->pts_text), "%s", text);
+        snprintf(state->pts_disasm, sizeof(state->pts_disasm),
+            "%s %s", insn->mnemonic, insn->op_str);
+    }
+    return produced;
+}
+
 // Three-same vector logic ops share one encoding class and differ
 // only in U (bit 29) and size (bits 23..22): AND/BIC/ORR/ORN at U = 0
 // and EOR/BSL/BIT/BIF at U = 1. Pinning both, plus Q = 1 for the 16B
@@ -31320,6 +31451,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_fmul_fneg_fold,
     check_movprfx_self,
     check_ptest_redundant,
+    check_ptest_fold,
     check_fsub_fabs_fold,
     check_sha3_fold,
     check_ldr_cvtf_fold,
