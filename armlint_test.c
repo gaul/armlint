@@ -22809,6 +22809,83 @@ static void test_undefined_after_call(void)
     assert(UND(P, BLR_X8, 0x3d8003e0u) == 0);       // str q0, [sp]
 }
 
+// The -a correctness audit's MOVPRFX check (check_movprfx_pair). The
+// words are clang's; the rejected pairs are the ones its assembler
+// refuses as unpredictable.
+static void test_movprfx_pair(void)
+{
+    static const char *const kName =
+        "MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE)";
+    enum {
+        kUnpred = 0x0420bce0,       // movprfx z0, z7
+        kMerge = 0x041124e0,        // movprfx z0.b, p1/m, z7.b
+        kZero = 0x041024e0,         // movprfx z0.b, p1/z, z7.b
+        kMergeD = 0x04d124e0,       // movprfx z0.d, p1/m, z7.d
+    };
+    static const struct {
+        uint32_t prefix;
+        uint32_t next;
+        int want;
+    } cases[] = {
+        // Allowed.
+        { kUnpred, 0x2520c020u, 0 },    // add z0.b, z0.b, #1
+        { kUnpred, 0x04000020u, 0 },    // add z0.b, p0/m, z0.b, z1.b
+        { kUnpred, 0x0417a420u, 0 },    // neg z0.b, p1/m, z1.b
+        { kUnpred, 0x04024020u, 0 },    // mla z0.b, p0/m, z1.b, z2.b
+        { kMerge, 0x04000420u, 0 },     // add z0.b, p1/m, z0.b, z1.b
+        { kZero, 0x04000420u, 0 },
+        { kMerge, 0x04100420u, 0 },     // mul z0.b, p1/m, z0.b, z1.b
+        { kMerge, 0x0417a420u, 0 },     // neg z0.b, p1/m, z1.b
+        { kMergeD, 0x65c08420u, 0 },    // fadd z0.d, p1/m, z0.d, z1.d
+        // Not an SVE instruction, or another prefix.
+        { kUnpred, 0x8b020020u, 1 },    // add x0, x1, x2
+        { kUnpred, 0xd503201fu, 1 },    // nop
+        { kMerge, 0x8b020020u, 1 },
+        // The second prefix is judged in turn, against the RET.
+        { kUnpred, kUnpred, 2 },
+        { kUnpred, kMerge, 2 },
+        // Another destination.
+        { kUnpred, 0x04000041u, 1 },    // add z1.b, p0/m, z1.b, z2.b
+        { kUnpred, 0x2520c021u, 1 },    // add z1.b, z1.b, #1
+        // The destination as the other source.
+        { kUnpred, 0x04000000u, 1 },    // add z0.b, p0/m, z0.b, z0.b
+        { kUnpred, 0x0417a000u, 1 },    // neg z0.b, p0/m, z0.b
+        { kMergeD, 0x65c08400u, 1 },    // fadd z0.d, p1/m, z0.d, z0.d
+        // Another governing predicate; only a predicated prefix has
+        // one to differ from.
+        { kMerge, 0x04000020u, 1 },     // add z0.b, p0/m, z0.b, z1.b
+        { kZero, 0x04000020u, 1 },
+        // Another element size.
+        { kMerge, 0x04400420u, 1 },     // add z0.h, p1/m, z0.h, z1.h
+        { kMerge, 0x0457a420u, 1 },     // neg z0.h, p1/m, z1.h
+        { kUnpred, 0x04400420u, 0 },
+        // An undecoded group is judged on its destination alone: a
+        // predicated prefix before the unpredicated ADD is one clang
+        // refuses and this does not report.
+        { kMerge, 0x2520c020u, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[12];
+        write_le32(&code[0], cases[i].prefix);
+        write_le32(&code[4], cases[i].next);
+        write_le32(&code[8], 0xd65f03c0u);      // ret
+        assert(run_named_features_check(code, 12,
+            ARMLINT_AUDIT_CORRECTNESS, kName) == cases[i].want);
+        // Off without the audit.
+        assert(run_named_features_check(code, 12, 0, kName) == 0);
+    }
+
+    // Only the next word is judged.
+    {
+        uint8_t code[12];
+        write_le32(&code[0], kUnpred);
+        write_le32(&code[4], 0x2520c020u);      // add z0.b, z0.b, #1
+        write_le32(&code[8], 0x8b020020u);      // add x0, x1, x2
+        assert(run_named_features_check(code, 12,
+            ARMLINT_AUDIT_CORRECTNESS, kName) == 0);
+    }
+}
+
 // The -a correctness audit's third check (check_exclusive_pair): what
 // lies between a load-exclusive and its store-exclusive, and whether
 // the two belong together.
@@ -26517,6 +26594,7 @@ static const char *const kNoRewrite[] = {
     "store with writeback of its own base (UNPREDICTABLE)",
     "load pair into one register twice (UNPREDICTABLE)",
     "store-exclusive status overlaps an operand (UNPREDICTABLE)",
+    "MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE)",
     "condition flags read after a call left them undefined",
     "scratch register read after an indirect call left it undefined "
     "(-m aapcs64)",
@@ -26740,6 +26818,7 @@ int main(void)
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();
+    test_movprfx_pair();
     test_frame_consistency();
     test_unwind_rows();
     test_br_x30();

@@ -1935,6 +1935,13 @@ struct armlint_state {
     size_t fmn_offset;
     char fmn_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // Pending SVE MOVPRFX awaiting the instruction it prefixes
+    // (check_movprfx_pair). mpx_word is the prefix's encoding.
+    bool mpx_active;
+    uint32_t mpx_word;
+    size_t mpx_offset;
+    char mpx_disasm[ARMLINT_FINDING_LINE_LEN];
+
     // Pending scalar FSUB (S or D) awaiting an adjacent FABS of its
     // destination (check_fsub_fabs_fold): the pair is FABD, whose
     // pseudocode applies FPAbs to the FPSub result. fab_type is the
@@ -3394,6 +3401,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->simd_zero_active = false;
     state->rem_active = false;
     state->fmn_active = false;
+    state->mpx_active = false;
     state->s3_active = false;
     state->fab_active = false;
     state->asc_active = false;
@@ -31224,6 +31232,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_unpredictable_overlap,
     check_undefined_after_call,
     check_exclusive_pair,
+    check_movprfx_pair,
     check_frame_consistency,
     check_and_lo32_mov,
     check_and_known_noop, // reads wzx_*: must precede its owner
@@ -31665,6 +31674,113 @@ bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
         return false;
     }
     return unp_check_word(state, insn_word(insn), offset, out);
+}
+
+// === MOVPRFX pairing (-a correctness) ===
+
+static bool is_movprfx(uint32_t op)
+{
+    return (op & 0xFFFFFC00u) == 0x0420BC00u        // movprfx zd, zn
+        || (op & 0xFF3EE000u) == 0x04102000u;       // zd.T, pg/z|m, zn.T
+}
+
+// Why the word after a MOVPRFX makes the pair UNPREDICTABLE, written
+// to why, or false when it is a use the rules allow or one this
+// classifier does not decode. The first two tests hold for every
+// encoding: an instruction MOVPRFX can prefix is an SVE one, is not
+// another MOVPRFX, and names its destructive destination in bits
+// 4:0. The others need the operand layout and are applied to three
+// groups only: the predicated integer binary operations, the
+// predicated integer unary operations and the predicated FP binary
+// operations.
+static bool movprfx_misuse(uint32_t pfx, uint32_t op, char *why, size_t cap)
+{
+    unsigned zd = pfx & 0x1Fu;
+    bool predicated = (pfx & 0xFFFFFC00u) != 0x0420BC00u;
+    if (((op >> 25) & 0xFu) != 0x2u || is_movprfx(op)) {
+        snprintf(why, cap, "the next instruction cannot take a prefix");
+        return true;
+    }
+    if ((op & 0x1Fu) != zd) {
+        snprintf(why, cap,
+            "the next instruction is not a destructive operation on z%u", zd);
+        return true;
+    }
+    bool decoded = (op & 0xFF20E000u) == 0x04000000u    // int binary
+        || (op & 0xFF30E000u) == 0x0410A000u            // int unary
+        || (op & 0xFF38E000u) == 0x65008000u;           // FP binary
+    if (!decoded) {
+        return false;
+    }
+    if (((op >> 5) & 0x1Fu) == zd) {
+        snprintf(why, cap,
+            "z%u is also the next instruction's other source", zd);
+        return true;
+    }
+    if (!predicated) {
+        return false;
+    }
+    unsigned pg = (pfx >> 10) & 0x7u;
+    unsigned next_pg = (op >> 10) & 0x7u;
+    if (next_pg != pg) {
+        snprintf(why, cap,
+            "the next instruction is governed by p%u, the prefix by p%u",
+            next_pg, pg);
+        return true;
+    }
+    if (((op >> 22) & 0x3u) != ((pfx >> 22) & 0x3u)) {
+        snprintf(why, cap,
+            "the next instruction's element size is not the prefix's");
+        return true;
+    }
+    return false;
+}
+
+bool check_movprfx_pair(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+        state->mpx_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool produced = false;
+
+    // The word after the prefix. One the decoder skipped is not
+    // judged, hence the offset test.
+    if (state->mpx_active && offset == state->mpx_offset + 4u) {
+        char why[ARMLINT_FINDING_DETAIL_LEN];
+        if (movprfx_misuse(state->mpx_word, op, why, sizeof(why))) {
+            out->name =
+                "MOVPRFX before an instruction it cannot prefix "
+                "(UNPREDICTABLE)";
+            out->start_offset = state->mpx_offset;
+            out->insn_count = 2;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail), "%s", why);
+            snprintf(out->lines[0], sizeof(out->lines[0]),
+                "%s", state->mpx_disasm);
+            snprintf(out->lines[1], sizeof(out->lines[1]),
+                "%s %s", insn->mnemonic, insn->op_str);
+            produced = true;
+        }
+    }
+    state->mpx_active = false;
+
+    // A MOVPRFX the walk reached (see check_unpredictable_overlap).
+    size_t slot = offset / 4u;
+    if (is_movprfx(op)
+            && (state->unp_reach == NULL
+                || (slot < state->unp_reach_slots
+                    && ((state->unp_reach[slot >> 3] >> (slot & 7u)) & 1u)
+                       != 0))) {
+        state->mpx_active = true;
+        state->mpx_word = op;
+        state->mpx_offset = offset;
+        snprintf(state->mpx_disasm, sizeof(state->mpx_disasm),
+            "%s %s", insn->mnemonic, insn->op_str);
+    }
+    return produced;
 }
 
 // === reads of what a call left undefined (-a correctness) ===

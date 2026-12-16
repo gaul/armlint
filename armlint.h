@@ -232,10 +232,12 @@ void armlint_state_reset(armlint_state *state);
 // as its constants. See check_const_audit.
 #define ARMLINT_AUDIT_CONST (1u << 18)
 // Correctness audit (-a correctness): findings that say the code is
-// suspected wrong rather than longer or slower than it need be. Three
+// suspected wrong rather than longer or slower than it need be. The
 // checks: the memory accesses the architecture leaves UNPREDICTABLE
 // because two register fields overlap (check_unpredictable_overlap),
-// reads of what a call left undefined (check_undefined_after_call),
+// SVE MOVPRFX before an instruction it cannot prefix
+// (check_movprfx_pair), reads of what a call left undefined
+// (check_undefined_after_call),
 // load-exclusive/store-exclusive pairs that break the pairing rules
 // (check_exclusive_pair), returns that leave the frame wrong
 // (check_frame_consistency), and, from that check too, unwind rows
@@ -1046,6 +1048,31 @@ bool check_const_audit(armlint_state *state, const cs_insn *insn,
 // overlaps an operand (UNPREDICTABLE)".
 bool check_unpredictable_overlap(armlint_state *state, const cs_insn *insn,
                                  size_t offset, armlint_finding *out);
+
+// Correctness audit (opt-in, ARMLINT_AUDIT_CORRECTNESS / -a
+// correctness): an SVE MOVPRFX followed by an instruction it cannot
+// prefix. The architecture defines the prefix only before a
+// destructive SVE instruction that writes the same register, does not
+// read that register through another operand and, for a predicated
+// MOVPRFX, has the same governing predicate and element size;
+// anything else is UNPREDICTABLE. Reported:
+//   * a next instruction that is not an SVE one, or is another
+//     MOVPRFX;
+//   * a next instruction whose bits 4:0, where every destructive SVE
+//     operation names its destination, are another register;
+//   * for the predicated integer binary and unary operations and the
+//     predicated FP binary operations, the only groups whose operands
+//     are decoded: the destination as the other source too, and after
+//     a predicated MOVPRFX a different governing predicate or element
+//     size.
+// The prefix must have been reached by the walk
+// check_unpredictable_overlap describes, and the next instruction
+// must be the next word. Assemblers refuse these pairs, so a finding
+// points at a code generator that assembles for itself. It is a
+// review item with no rewrite. Reported as "MOVPRFX before an
+// instruction it cannot prefix (UNPREDICTABLE)".
+bool check_movprfx_pair(armlint_state *state, const cs_insn *insn,
+                        size_t offset, armlint_finding *out);
 
 // Correctness audit, second check: a read of something the procedure
 // call standard does not carry across the call before it, with

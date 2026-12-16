@@ -1,0 +1,31 @@
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x0 <_main>: the next instruction cannot take a prefix (2 instructions)
+  movprfx z0, z7
+  add x0, x1, x2
+
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x8 <_main+0x8>: the next instruction is not a destructive operation on z0 (2 instructions)
+  movprfx z0, z7
+  add z1.b, p0/m, z1.b, z2.b
+
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x10 <_main+0x10>: z0 is also the next instruction's other source (2 instructions)
+  movprfx z0, z7
+  add z0.b, p0/m, z0.b, z0.b
+
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x18 <_main+0x18>: the next instruction is governed by p0, the prefix by p1 (2 instructions)
+  movprfx z0.b, p1/m, z7.b
+  add z0.b, p0/m, z0.b, z1.b
+
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x20 <_main+0x20>: the next instruction's element size is not the prefix's (2 instructions)
+  movprfx z0.b, p1/z, z7.b
+  add z0.h, p1/m, z0.h, z1.h
+
+MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE) at offset: 0x28 <_main+0x28>: the next instruction cannot take a prefix (2 instructions)
+  movprfx z0, z7
+  movprfx z0, z7
+
+Optimization opportunities by type:
+       6  MOVPRFX before an instruction it cannot prefix (UNPREDICTABLE)
+
+Optimization opportunities by function:
+       6  _main
+
+6 optimization opportunities in 24 instructions

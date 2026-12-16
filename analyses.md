@@ -5363,8 +5363,67 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   compilers and JITs do not emit the overlaps, and that the check is
   silent on 385M instructions of code that is right.
 * Not covered: the overlaps of the memory-copy instructions (`cpy*`,
-  `set*`), of `ldiapp`/`stilp`, and SVE's `movprfx` pairing rules,
-  which are UNPREDICTABLE in the same sense.
+  `set*`) and of `ldiapp`/`stilp`, which are UNPREDICTABLE in the
+  same sense. SVE's `movprfx` pairing rules are the
+  [next section](#movprfx-before-an-instruction-it-cannot-prefix--a-correctness).
+
+## MOVPRFX before an instruction it cannot prefix (`-a correctness`)
+
+*Correctness audit: reported only under `-a correctness`.*
+
+* SVE's `movprfx` is defined only as the prefix of the instruction
+  after it, which must be a destructive SVE operation that writes the
+  register the prefix wrote, does not read that register through
+  another operand and, when the prefix is predicated, has the same
+  governing predicate and element size. Any other pair is
+  UNPREDICTABLE:
+
+  ```
+  movprfx z0, z7
+  add     z1.b, p0/m, z1.b, z2.b    ; another destination
+
+  movprfx z0, z7
+  add     z0.b, p0/m, z0.b, z0.b    ; z0 is the other source too
+
+  movprfx z0.b, p1/m, z7.b
+  add     z0.b, p0/m, z0.b, z1.b    ; p0, the prefix p1
+
+  movprfx z0.b, p1/z, z7.b
+  add     z0.h, p1/m, z0.h, z1.h    ; halfwords, the prefix bytes
+  ```
+
+  Reported as "MOVPRFX before an instruction it cannot prefix
+  (UNPREDICTABLE)", the detail saying which rule.
+* What is tested. For every next word: that it is an SVE encoding,
+  that it is not another `movprfx`, and that bits 4:0, where every
+  destructive SVE operation names its destination, are the prefix's
+  register. For three groups whose operands are decoded -- the
+  predicated integer binary operations (`add`, `mul`, `smax`, `and`,
+  ...), the predicated integer unary operations (`neg`, `abs`, `cnt`,
+  ...) and the predicated FP binary operations (`fadd`, `fmul`, ...)
+  -- also that bits 9:5 are another register and, after a predicated
+  prefix, that the predicate and the size match.
+* What is not. A non-destructive SVE instruction whose bits 4:0
+  happen to equal the prefix's register (`ldr z0, [x1]` after `movprfx
+  z0, z7`), the operand rules outside the three groups, and a
+  predicated prefix before an unpredicated operation all pass
+  unreported. The check errs toward silence: every rule it applies
+  holds for every encoding it applies it to.
+* The prefix must have been reached by the walk of the
+  [overlap audit](#unpredictable-register-overlap--a-correctness),
+  which keeps data in a text section from matching, and the
+  instruction judged is the next word. A branch to the second
+  instruction of a legal pair is not looked for.
+* It is a review item with no rewrite. Assemblers refuse these pairs
+  (clang: "instruction is unpredictable when following a movprfx"), so
+  a finding points at a code generator that assembles for itself.
+* **Verification.** `test_movprfx_pair` (26 word-level cases) and
+  `fixtures/movprfx_pair.s`. Against clang 23's assembler as oracle
+  (2026-12-16): 4,983 SVE and SVE2 instructions, each after seven
+  prefixes (the right one, another register, a matching and a
+  mismatching predicate and size), 34,881 pairs. clang refuses 31,360;
+  the check reports 5,730 of those and none of the 3,521 clang
+  accepts.
 
 ## read of what a call left undefined (`-a correctness`)
 
