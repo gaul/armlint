@@ -16909,31 +16909,31 @@ static void test_add_sve_ld1_fold(void)
     } cases[] = {
         // add x16, x1, x16 ; ld1b z0.b, p0/z, [x16] ; mov x16, #0
         { L, { 0x8b100030u, 0xa400a200u, 0xd2800010u }, 3, 1,
-          "-> ld1b {z0.b}, p0/z, [x1, x16]" },
+          "-> ld1b z0.b, p0/z, [x1, x16]" },
         // add x16, x1, x16 ; ld1b z0.b, p0/z, [x16]
         { L, { 0x8b100030u, 0xa400a200u }, 2, 0,
           NULL },
         // add x16, x1, x2, lsl #3 ; ld1d z0.d, p0/z, [x16] ; mov x16, #0
         { L, { 0x8b020c30u, 0xa5e0a200u, 0xd2800010u }, 3, 1,
-          "-> ld1d {z0.d}, p0/z, [x1, x2, lsl #3]" },
+          "-> ld1d z0.d, p0/z, [x1, x2, lsl #3]" },
         // add x16, sp, x2, lsl #1 ; ld1sh z0.d, p3/z, [x16] ; mov x16, #0
         { L, { 0x8b2267f0u, 0xa500ae00u, 0xd2800010u }, 3, 1,
-          "-> ld1sh {z0.d}, p3/z, [sp, x2, lsl #1]" },
+          "-> ld1sh z0.d, p3/z, [sp, x2, lsl #1]" },
         // add x16, x1, x2, lsl #2 ; ld1sw z0.d, p0/z, [x16] ; mov x16, #0
         { L, { 0x8b020830u, 0xa480a200u, 0xd2800010u }, 3, 1,
-          "-> ld1sw {z0.d}, p0/z, [x1, x2, lsl #2]" },
+          "-> ld1sw z0.d, p0/z, [x1, x2, lsl #2]" },
         // add x16, x1, x2 ; ld1sb z0.h, p0/z, [x16] ; mov x16, #0
         { L, { 0x8b020030u, 0xa5c0a200u, 0xd2800010u }, 3, 1,
-          "-> ld1sb {z0.h}, p0/z, [x1, x2]" },
+          "-> ld1sb z0.h, p0/z, [x1, x2]" },
         // add x16, x1, x2, lsl #2 ; st1w z1.s, p0, [x16] ; mov x16, #0
         { S, { 0x8b020830u, 0xe540e201u, 0xd2800010u }, 3, 1,
-          "-> st1w {z1.s}, p0, [x1, x2, lsl #2]" },
+          "-> st1w z1.s, p0, [x1, x2, lsl #2]" },
         // add x16, x1, x2 ; st1b z1.d, p7, [x16] ; mov x16, #0
         { S, { 0x8b020030u, 0xe460fe01u, 0xd2800010u }, 3, 1,
-          "-> st1b {z1.d}, p7, [x1, x2]" },
+          "-> st1b z1.d, p7, [x1, x2]" },
         // add x16, x1, x2, lsl #3 ; st1d z1.d, p0, [x16] ; mov x16, #0
         { S, { 0x8b020c30u, 0xe5e0e201u, 0xd2800010u }, 3, 1,
-          "-> st1d {z1.d}, p0, [x1, x2, lsl #3]" },
+          "-> st1d z1.d, p0, [x1, x2, lsl #3]" },
         // add x16, x1, x2 ; ld1d z0.d, p0/z, [x16] ; mov x16, #0
         { L, { 0x8b020030u, 0xa5e0a200u, 0xd2800010u }, 3, 0,
           NULL },

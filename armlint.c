@@ -25542,27 +25542,44 @@ static bool decode_sub_imm_x(uint32_t op,
 // An SVE contiguous load or store in the scalar plus immediate form
 // with a zero offset: LD1B/LD1H/LD1W/LD1D and the sign-extending
 // LD1SB/LD1SH/LD1SW, or ST1B/ST1H/ST1W/ST1D, at [Xn|SP]. Sets the
-// log2 of the element size in memory.
-static bool sve_contiguous_at_base(uint32_t op, unsigned *msz, bool *store)
+// log2 of the element size in memory and writes the instruction up
+// to its address, "ld1b z0.b, p0/z, ", to text. The text is built
+// here because Capstone 5 and 6 space the register list differently.
+static bool sve_contiguous_at_base(uint32_t op, unsigned *msz, bool *store,
+                                   char *text, size_t cap)
 {
+    unsigned zt = op & 0x1Fu;
+    unsigned pg = (op >> 10) & 0x7u;
     if ((op & 0xFE1FE000u) == 0xA400A000u) {
         // dtype, bits 24:21: the memory size is its top two bits but
         // for the sign-extending loads.
-        static const uint8_t ld_msz[16] = {
-            0, 0, 0, 0,     // ld1b to B, H, S, D
-            2, 1, 1, 1,     // ld1sw; ld1h to H, S, D
-            1, 1, 2, 2,     // ld1sh to D, S; ld1w to S, D
-            0, 0, 0, 3,     // ld1sb to D, S, H; ld1d
+        static const struct {
+            const char *mnem;
+            char elem;
+            uint8_t msz;
+        } ld[16] = {
+            { "ld1b", 'b', 0 }, { "ld1b", 'h', 0 }, { "ld1b", 's', 0 },
+            { "ld1b", 'd', 0 }, { "ld1sw", 'd', 2 }, { "ld1h", 'h', 1 },
+            { "ld1h", 's', 1 }, { "ld1h", 'd', 1 }, { "ld1sh", 'd', 1 },
+            { "ld1sh", 's', 1 }, { "ld1w", 's', 2 }, { "ld1w", 'd', 2 },
+            { "ld1sb", 'd', 0 }, { "ld1sb", 's', 0 }, { "ld1sb", 'h', 0 },
+            { "ld1d", 'd', 3 },
         };
-        *msz = ld_msz[(op >> 21) & 0xFu];
+        unsigned dtype = (op >> 21) & 0xFu;
+        *msz = ld[dtype].msz;
         *store = false;
+        snprintf(text, cap, "%s z%u.%c, p%u/z, ", ld[dtype].mnem, zt,
+            ld[dtype].elem, pg);
         return true;
     }
     if ((op & 0xFE1FE000u) == 0xE400E000u) {
+        unsigned size = (op >> 21) & 0x3u;
         *msz = (op >> 23) & 0x3u;
         *store = true;
+        snprintf(text, cap, "st1%c z%u.%c, p%u, ", "bhwd"[*msz], zt,
+            "bhsd"[size], pg);
         // The elements are no narrower than what is stored.
-        return ((op >> 21) & 0x3u) >= *msz;
+        return size >= *msz;
     }
     return false;
 }
@@ -25671,9 +25688,10 @@ bool check_add_ldr_register_offset(armlint_state *state,
         // dead by the forward scan.
         unsigned sve_msz;
         bool sve_store;
-        const char *bracket = strchr(insn->op_str, '[');
-        if (!matched && state->add_pending_ext == 0 && bracket != NULL
-                && sve_contiguous_at_base(op, &sve_msz, &sve_store)
+        char sve_text[48];
+        if (!matched && state->add_pending_ext == 0
+                && sve_contiguous_at_base(op, &sve_msz, &sve_store,
+                                          sve_text, sizeof(sve_text))
                 && ((op >> 5) & 0x1Fu) == state->add_pending_rd
                 && sve_msz == state->add_pending_shift) {
             out->name = sve_store
@@ -25694,14 +25712,12 @@ bool check_add_ldr_register_offset(armlint_state *state,
                     state->add_pending_rm, sve_msz);
             }
             snprintf(out->detail, sizeof(out->detail),
-                "-> %s %.*s[%s, %s]", insn->mnemonic,
-                (int)(bracket - insn->op_str), insn->op_str,
-                base_buf, index_buf);
+                "-> %s[%s, %s]", sve_text, base_buf, index_buf);
             finding_rewrite_tail(out);
             snprintf(out->lines[0], sizeof(out->lines[0]),
                 "%s", state->add_pending_disasm);
             snprintf(out->lines[1], sizeof(out->lines[1]),
-                "%s %s", insn->mnemonic, insn->op_str);
+                "%s[x%u]", sve_text, state->add_pending_rd);
             defer_dead_mov(state, out, state->add_pending_rd);
         }
         // Strict adjacency: clear regardless of match.

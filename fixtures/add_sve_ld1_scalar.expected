@@ -1,22 +1,22 @@
-ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x4 <_main+0x4>: -> ld1b {z0.b}, p0/z, [x1, x16] (2 instructions)
+ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x4 <_main+0x4>: -> ld1b z0.b, p0/z, [x1, x16] (2 instructions)
   add x16, x1, x16
-  ld1b {z0.b}, p0/z, [x16]
+  ld1b z0.b, p0/z, [x16]
 
-ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x10 <_main+0x10>: -> ld1d {z0.d}, p0/z, [x1, x2, lsl #3] (2 instructions)
+ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x10 <_main+0x10>: -> ld1d z0.d, p0/z, [x1, x2, lsl #3] (2 instructions)
   add x16, x1, x2, lsl #3
-  ld1d {z0.d}, p0/z, [x16]
+  ld1d z0.d, p0/z, [x16]
 
-ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x1c <_main+0x1c>: -> ld1sh {z0.d}, p3/z, [x1, x2, lsl #1] (2 instructions)
+ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x1c <_main+0x1c>: -> ld1sh z0.d, p3/z, [x1, x2, lsl #1] (2 instructions)
   add x16, x1, x2, lsl #1
-  ld1sh {z0.d}, p3/z, [x16]
+  ld1sh z0.d, p3/z, [x16]
 
-ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x28 <_main+0x28>: -> ld1w {z0.s}, p0/z, [sp, x2, lsl #2] (2 instructions)
+ADD + SVE LD1 foldable to scalar-plus-scalar LD1 at offset: 0x28 <_main+0x28>: -> ld1w z0.s, p0/z, [sp, x2, lsl #2] (2 instructions)
   add x16, sp, x2, lsl #2
-  ld1w {z0.s}, p0/z, [x16]
+  ld1w z0.s, p0/z, [x16]
 
-ADD + SVE ST1 foldable to scalar-plus-scalar ST1 at offset: 0x34 <_main+0x34>: -> st1w {z1.s}, p0, [x1, x2, lsl #2] (2 instructions)
+ADD + SVE ST1 foldable to scalar-plus-scalar ST1 at offset: 0x34 <_main+0x34>: -> st1w z1.s, p0, [x1, x2, lsl #2] (2 instructions)
   add x16, x1, x2, lsl #2
-  st1w {z1.s}, p0, [x16]
+  st1w z1.s, p0, [x16]
 
 Optimization opportunities by type:
        4  ADD + SVE LD1 foldable to scalar-plus-scalar LD1
