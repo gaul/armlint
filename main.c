@@ -3536,11 +3536,10 @@ static bool macho_stack_chk_sites(FILE *f, long base_offset,
 // reported back to the user in findings; symbols/nsymbols (possibly
 // NULL/0) annotate verbose findings with the containing function.
 // When restricted is set, only the nkeep ranges in keep are linted
-// (see mask_outside_ranges). The census is restricted only under -f
-// -- it is a description of the file, not a per-function report,
-// unless one function is exactly what was asked for -- and then it
-// scans each kept range as its own slice rather than through the
-// mask, so the masked words do not count as undecodable. relocs (NULL
+// (see mask_outside_ranges). The census never masks: under -f it
+// scans each kept range as its own slice, so the masked words do not
+// count as undecodable, and otherwise it takes the ranges as the
+// claimed ones (see armlint_census_scan_claimed). relocs (NULL
 // and 0 for none) are the section offsets of the words a relocation
 // patches in an object, masked for everything but the census.
 static int scan_code(FILE *f, const char *path, long base_offset,
@@ -3597,7 +3596,13 @@ static int scan_code(FILE *f, const char *path, long base_offset,
         // Census mode: tally only. The report prints once, after every
         // section of every slice has been scanned. Boundaries feed the
         // per-function pac-ret coverage.
-        if (restricted) {
+        if (restricted && g_func == NULL) {
+            // code_range is two uint64_t, the pairs the census takes.
+            armlint_census_scan_claimed(g_census, handle, buf, aligned,
+                                        vmaddr, g_features, symbols,
+                                        nsymbols, (const uint64_t *)keep,
+                                        nkeep);
+        } else if (restricted) {
             for (size_t k = 0; k < nkeep; k++) {
                 uint64_t start = keep[k].start & ~(uint64_t)3;
                 uint64_t end = (keep[k].end + 3) & ~(uint64_t)3;
@@ -3737,11 +3742,14 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
     // sections exactly as before. STT_FUNC and STT_GNU_IFUNC symbols
     // place the functions; a table that kept its symbols but dropped
     // their types (some strippers do) must not exclude every byte, so
-    // the restriction needs at least one. -A forces the full sweep,
-    // and the census never restricts. Mach-O records no symbol sizes,
-    // so this is an ELF-only gate.
+    // the restriction needs at least one. -A forces the full sweep.
+    // The census takes a wider set of ranges, built below, as the
+    // claimed ones: the words no symbol claims and no branch reaches
+    // otherwise count as instructions of whatever they happen to
+    // decode to. Mach-O records no symbol sizes, so this is an
+    // ELF-only gate.
     size_t nfunc_syms = 0;
-    if (have_symtab && !g_scan_all && g_census == NULL && g_func == NULL) {
+    if (have_symtab && !g_scan_all && g_func == NULL) {
         for (size_t s = 0; s < nsyms; ++s) {
             unsigned type = syms[s].st_info & 0xfu;
             if ((type == STT_FUNC || type == STT_GNU_IFUNC)
@@ -3988,6 +3996,69 @@ static int scan_elf(FILE *f, const char *path, uint64_t file_size, csh handle)
                 }
                 g_restrict_symbols += nkeep;
             }
+        }
+        // The census keeps more than the lint scan does. It answers
+        // what the file's code uses, and leaving out an assembly
+        // routine whose label carries no .type would lose exactly the
+        // instructions it is asked about; so every anchor counts --
+        // the bare global labels too -- each reaching to its size or,
+        // unsized, to the next anchor. A section holding no function
+        // symbol (the PLT) is counted whole. These are the claimed
+        // ranges; the census itself decides which of the gaps between
+        // them are code (see armlint_census_scan_claimed).
+        if (g_census != NULL && g_func == NULL && restricted) {
+            code_range *all = nkeep != 0
+                ? malloc((nkeep + ntable) * sizeof(*all)) : NULL;
+            size_t nall = 0;
+            if (all != NULL) {
+                memcpy(all, keep, nkeep * sizeof(*all));
+                nall = nkeep;
+                for (size_t k = 0; k < ntable; k++) {
+                    if (table[k].vaddr < shdr->sh_addr
+                            || table[k].vaddr - shdr->sh_addr
+                               >= shdr->sh_size) {
+                        continue;
+                    }
+                    uint64_t off = table[k].vaddr - shdr->sh_addr;
+                    uint64_t end = shdr->sh_size;
+                    if (table[k].size != 0) {
+                        end = table[k].size > shdr->sh_size - off
+                            ? shdr->sh_size : off + table[k].size;
+                    } else {
+                        for (size_t m = k + 1; m < ntable; m++) {
+                            if (table[m].vaddr > table[k].vaddr) {
+                                if (table[m].vaddr - shdr->sh_addr < end) {
+                                    end = table[m].vaddr - shdr->sh_addr;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    all[nall].start = off;
+                    all[nall].end = end;
+                    nall++;
+                }
+                qsort(all, nall, sizeof(*all), code_range_cmp);
+                size_t w = 0;
+                for (size_t k = 0; k < nall; k++) {
+                    uint64_t start = all[k].start & ~(uint64_t)3;
+                    uint64_t end = (all[k].end + 3) & ~(uint64_t)3;
+                    if (w != 0 && start <= all[w - 1].end) {
+                        if (end > all[w - 1].end) {
+                            all[w - 1].end = end;
+                        }
+                    } else if (end > start) {
+                        all[w].start = start;
+                        all[w].end = end;
+                        w++;
+                    }
+                }
+                nall = w;
+            }
+            free(keep);
+            keep = all;
+            nkeep = nall;
+            restricted = nall != 0;
         }
 
         // ELF has no arm64e slice concept: pac-ret/BTI on Linux is

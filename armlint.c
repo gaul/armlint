@@ -34429,6 +34429,7 @@ struct armlint_census {
     size_t baseline;
     size_t instructions;
     size_t skipped;
+    size_t unclaimed;      // unreached words outside the claimed ranges
     // Per-function pac-ret coverage, tallied only when the caller
     // supplies function boundaries: how many functions the boundaries
     // delimit across the scanned ranges, and how many of them contain
@@ -34473,6 +34474,11 @@ size_t armlint_census_instructions(const armlint_census *census)
 size_t armlint_census_skipped(const armlint_census *census)
 {
     return census == NULL ? 0 : census->skipped;
+}
+
+size_t armlint_census_unclaimed(const armlint_census *census)
+{
+    return census == NULL ? 0 : census->unclaimed;
 }
 
 size_t armlint_census_functions(const armlint_census *census)
@@ -34950,10 +34956,249 @@ static void census_function(armlint_census *census, const uint8_t *inst,
     h->shadow_stack += scs;
 }
 
+static bool census_bit(const uint8_t *bits, size_t i)
+{
+    return (bits[i / 8] >> (i % 8)) & 1u;
+}
+
+static void census_bit_set(uint8_t *bits, size_t i)
+{
+    bits[i / 8] |= (uint8_t)(1u << (i % 8));
+}
+
+static uint32_t census_word(const uint8_t *inst, size_t i)
+{
+    return (uint32_t)inst[4 * i] | (uint32_t)inst[4 * i + 1] << 8
+        | (uint32_t)inst[4 * i + 2] << 16 | (uint32_t)inst[4 * i + 3] << 24;
+}
+
+// Whether word i is a source the two markers below believe: inside
+// `allow` (NULL for every word) and outside `ignore` (NULL for none).
+static bool census_source(const uint8_t *allow, const uint8_t *ignore,
+                          size_t i)
+{
+    return (allow == NULL || census_bit(allow, i))
+        && (ignore == NULL || !census_bit(ignore, i));
+}
+
+// Mark, one bit per word of `inst`, the words a PC-relative literal
+// load reads: 4, 8 or 16 bytes by the register loaded. A load reading
+// its own word -- an unrelocated one in an object -- marks nothing.
+static void census_mark_literals(const uint8_t *inst, size_t len,
+                                 const uint8_t *allow, const uint8_t *ignore,
+                                 uint8_t *marks)
+{
+    size_t nwords = len / 4;
+    for (size_t i = 0; i < nwords; i++) {
+        uint32_t w = census_word(inst, i);
+        // LDR (literal): opc 011 V 00 imm19 Rt.
+        if ((w & 0x3B000000u) != 0x18000000u
+                || !census_source(allow, ignore, i)) {
+            continue;
+        }
+        unsigned opc = w >> 30;
+        bool simd = (w >> 26) & 1u;
+        if (opc == 3u) {
+            continue;                   // PRFM, or unallocated
+        }
+        size_t n = simd ? (size_t)1 << opc : (opc == 1u ? 2 : 1);
+        int64_t off = (int64_t)((w >> 5) & 0x7FFFFu);
+        if (off & 0x40000) {
+            off -= 0x80000;
+        }
+        int64_t t = (int64_t)i + off;
+        if (off == 0 || t < 0 || (uint64_t)t + n > nwords) {
+            continue;
+        }
+        for (size_t k = 0; k < n; k++) {
+            census_bit_set(marks, (size_t)t + k);
+        }
+    }
+}
+
+// The literal-pool words of `inst`, as the loads inside `allow` name
+// them. A pool word can itself look like a literal load and would mark
+// real code, so the loads are taken in two rounds: the second believes
+// only the loads the first did not mark as data. `scratch` and `lit`
+// are zeroed bitmaps of the buffer's words.
+static void census_literals(const uint8_t *inst, size_t len,
+                            const uint8_t *allow, uint8_t *scratch,
+                            uint8_t *lit)
+{
+    size_t bytes = len / 32 + 1;
+    memset(scratch, 0, bytes);
+    memset(lit, 0, bytes);
+    census_mark_literals(inst, len, allow, NULL, scratch);
+    census_mark_literals(inst, len, allow, scratch, lit);
+}
+
+// The word a direct branch or an ADR at word i names -- B and BL,
+// B.cond and BC.cond, CBZ/CBNZ, TBZ/TBNZ -- when it is inside the
+// buffer.
+static bool census_target(const uint8_t *inst, size_t nwords, size_t i,
+                          size_t *target)
+{
+    uint32_t w = census_word(inst, i);
+    int64_t off;
+    if ((w & 0x7C000000u) == 0x14000000u) {
+        off = (int64_t)(w & 0x03FFFFFFu);
+        if (off & 0x02000000) {
+            off -= 0x04000000;
+        }
+    } else if ((w & 0xFF000000u) == 0x54000000u
+               || (w & 0x7E000000u) == 0x34000000u) {
+        off = (int64_t)((w >> 5) & 0x7FFFFu);
+        if (off & 0x40000) {
+            off -= 0x80000;
+        }
+    } else if ((w & 0x7E000000u) == 0x36000000u) {
+        off = (int64_t)((w >> 5) & 0x3FFFu);
+        if (off & 0x2000) {
+            off -= 0x4000;
+        }
+    } else if ((w & 0x9F000000u) == 0x10000000u) {
+        // ADR: a byte offset, immlo in bits 30:29.
+        off = (int64_t)(((w >> 5) & 0x7FFFFu) << 2 | ((w >> 29) & 0x3u));
+        if (off & 0x100000) {
+            off -= 0x200000;
+        }
+        off >>= 2;
+    } else {
+        return false;
+    }
+    int64_t t = (int64_t)i + off;
+    if (t < 0 || (uint64_t)t >= nwords) {
+        return false;
+    }
+    *target = (size_t)t;
+    return true;
+}
+
+// Mark the words the believed sources' branches and ADRs name.
+static void census_mark_targets(const uint8_t *inst, size_t len,
+                                const uint8_t *allow, const uint8_t *ignore,
+                                uint8_t *marks)
+{
+    size_t nwords = len / 4;
+    for (size_t i = 0; i < nwords; i++) {
+        size_t t;
+        if (census_target(inst, nwords, i, &t)
+                && census_source(allow, ignore, i)) {
+            census_bit_set(marks, t);
+        }
+    }
+}
+
+// Whether control cannot run past word `w`: B, BR, RET and the rest of
+// the unconditional register branches, and the permanently undefined
+// and exception-generating words.
+static bool census_word_stops(uint32_t w)
+{
+    return (w & 0xFC000000u) == 0x14000000u
+        || (w & 0xFE9F0000u) == 0xD61F0000u
+        || (w & 0xFF000000u) == 0xD4000000u
+        || (w & 0xFFFF0000u) == 0;
+}
+
+// A gap of this many words or fewer between two claimed ranges is
+// alignment padding at most, whatever precedes it.
+#define CENSUS_PAD_WORDS 3
+
+// The words of `inst` to count, given the ranges the symbol table
+// claims: those, and the code the gaps between them hold by the
+// evidence. A run of gap words is code from where a branch or ADR in
+// counted code lands -- or from the gap's start, when counted code
+// falls into a gap longer than padding -- up to the word control
+// cannot run past. Assembly leaves such code behind (x264's helpers
+// carry no symbol at all) and ART its out-of-line stubs; a run can
+// reach the next, so the test repeats until nothing is added. What
+// stays out is what nothing reaches: padding, and the header word ART
+// puts before each compiled method. Returns NULL without the memory.
+static uint8_t *census_claim(const uint8_t *inst, size_t len,
+                             const uint64_t *claimed, size_t nclaimed)
+{
+    size_t nwords = len / 4;
+    size_t bytes = len / 32 + 1;
+    uint8_t *keep = calloc(bytes, 1);
+    uint8_t *scratch = malloc(bytes);
+    uint8_t *lit = malloc(bytes);
+    uint8_t *targets = malloc(bytes);
+    if (keep == NULL || scratch == NULL || lit == NULL || targets == NULL) {
+        free(keep);
+        keep = NULL;
+        nclaimed = 0;
+    }
+    for (size_t k = 0; k < nclaimed; k++) {
+        uint64_t start = claimed[2 * k] / 4;
+        uint64_t end = (claimed[2 * k + 1] + 3) / 4;
+        for (uint64_t i = start; i < end && i < nwords; i++) {
+            census_bit_set(keep, (size_t)i);
+        }
+    }
+    for (int round = 0; keep != NULL && round < 64; round++) {
+        census_literals(inst, len, keep, scratch, lit);
+        memset(targets, 0, bytes);
+        census_mark_targets(inst, len, keep, lit, targets);
+        bool grew = false;
+        for (size_t i = 0; i < nwords; i++) {
+            if (census_bit(keep, i)) {
+                continue;
+            }
+            size_t end = i;
+            while (end < nwords && !census_bit(keep, end)) {
+                end++;
+            }
+            // Falling in: the word before must let control past (a
+            // method that ends in a call that never returns does, as
+            // far as its encoding says), so the gap must also be
+            // longer than padding and open with something to run.
+            bool run = end - i > CENSUS_PAD_WORDS && i > 0
+                && !census_bit(lit, i - 1)
+                && !census_word_stops(census_word(inst, i - 1));
+            for (size_t k = i; k < end; k++) {
+                uint32_t w = census_word(inst, k);
+                run = (run || census_bit(targets, k))
+                    && (w & 0xFFFF0000u) != 0;
+                if (!run) {
+                    continue;
+                }
+                census_bit_set(keep, k);
+                grew = true;
+                // A forward branch of the run opens the next one in
+                // this same pass.
+                size_t t;
+                if (census_target(inst, nwords, k, &t)) {
+                    census_bit_set(targets, t);
+                }
+                run = !census_word_stops(w);
+            }
+            i = end;
+        }
+        if (!grew) {
+            break;
+        }
+    }
+    free(scratch);
+    free(lit);
+    free(targets);
+    return keep;
+}
+
 void armlint_census_scan(armlint_census *census, csh handle,
                          const uint8_t *inst, size_t len,
                          uint64_t base_addr, unsigned features,
                          const armlint_symbol *symbols, size_t nsymbols)
+{
+    armlint_census_scan_claimed(census, handle, inst, len, base_addr,
+                                features, symbols, nsymbols, NULL, 0);
+}
+
+void armlint_census_scan_claimed(armlint_census *census, csh handle,
+                                 const uint8_t *inst, size_t len,
+                                 uint64_t base_addr, unsigned features,
+                                 const armlint_symbol *symbols,
+                                 size_t nsymbols,
+                                 const uint64_t *claimed, size_t nclaimed)
 {
     if (census == NULL) {
         return;
@@ -34983,6 +35228,24 @@ void armlint_census_scan(armlint_census *census, csh handle,
         return;
     }
 
+    // Literal pools are data too, and decode as anything: the words
+    // "vbpE" are an SVE2 ADDHNB, and half of a double pi is a BC.cond.
+    // Step over every word a literal load reads, and over the words
+    // the symbol table leaves unclaimed that nothing reaches. Without
+    // the memory, nothing is stepped over.
+    uint8_t *keep = nclaimed != 0
+        ? census_claim(inst, len, claimed, nclaimed) : NULL;
+    size_t mark_bytes = len / 32 + 1;
+    uint8_t *scratch = malloc(mark_bytes);
+    uint8_t *lit = malloc(mark_bytes);
+    if (scratch != NULL && lit != NULL) {
+        census_literals(inst, len, keep, scratch, lit);
+    } else {
+        free(lit);
+        lit = NULL;
+    }
+    free(scratch);
+
     const uint8_t *code = inst;
     size_t size = len;
     uint64_t address = base_addr;
@@ -34995,6 +35258,15 @@ void armlint_census_scan(armlint_census *census, csh handle,
             code += pool;
             size -= pool;
             address += pool;
+            continue;
+        }
+        size_t word = (size_t)(code - inst) / 4;
+        bool out = keep != NULL && !census_bit(keep, word);
+        if (out || (lit != NULL && census_bit(lit, word))) {
+            census->unclaimed += out;
+            code += 4;
+            size -= 4;
+            address += 4;
             continue;
         }
         uint64_t insn_addr = address;
@@ -35030,6 +35302,8 @@ void armlint_census_scan(armlint_census *census, csh handle,
         }
     }
 
+    free(lit);
+    free(keep);
     cs_free(insn, 1);
 }
 
@@ -35079,6 +35353,12 @@ void armlint_census_print(const armlint_census *census, bool verbose)
 
     printf("ISA census: %zu instructions, %zu undecodable words skipped\n",
         census->instructions, census->skipped);
+    if (census->unclaimed > 0) {
+        printf("  %zu word%s outside the function symbols left out: no "
+            "branch reaches %s (-A counts every word)\n",
+            census->unclaimed, census->unclaimed == 1 ? "" : "s",
+            census->unclaimed == 1 ? "it" : "them");
+    }
     printf("  Armv8.0 baseline: %zu\n", census->baseline);
     // Only versions a table feature maps to appear as rungs; 8.2 adds
     // no mandatory user-level instructions, so it has none.

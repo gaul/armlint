@@ -4633,6 +4633,24 @@ void armlint_census_scan(armlint_census *census, csh handle,
                          uint64_t base_addr, unsigned features,
                          const armlint_symbol *symbols, size_t nsymbols);
 
+// The same, for a buffer whose function symbols claim only part of it:
+// `claimed` holds nclaimed (start, end) byte-offset pairs, end
+// exclusive. Words outside them are counted only where a branch or ADR
+// from counted code lands in their gap, or counted code falls into a
+// gap longer than alignment padding; the rest -- padding, and data such
+// as the header word ART puts before each compiled method -- are left
+// out and tallied by armlint_census_unclaimed. In both forms the words
+// a PC-relative literal load reads are data and are not counted.
+void armlint_census_scan_claimed(armlint_census *census, csh handle,
+                                 const uint8_t *inst, size_t len,
+                                 uint64_t base_addr, unsigned features,
+                                 const armlint_symbol *symbols,
+                                 size_t nsymbols,
+                                 const uint64_t *claimed, size_t nclaimed);
+
+// Words left out as unclaimed and unreached; 0 for a NULL census.
+size_t armlint_census_unclaimed(const armlint_census *census);
+
 // Print the census: totals, the mandatory-from ladder by version, the
 // optional-feature and branch-protection lines, and the highest
 // mandatory-from version seen. Verbose adds up to four sample addresses

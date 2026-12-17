@@ -118,8 +118,14 @@ run 1 untyped.o
 expect '^       2  CSEL same-operand identity$' "untyped labels restrict nothing"
 reject 'scan restricted'
 
-# The census is a description of the file and never restricts.
+# The census leaves out the words no symbol claims, and says so.
 run 0 -i sized.o
+expect '^ISA census: 2 instructions, 0 undecodable words skipped$'
+expect '^  2 words outside the function symbols left out: no branch reaches them \(-A counts every word\)$'
+run 0 -i -A sized.o
+expect '^ISA census: 4 instructions, 0 undecodable words skipped$'
+reject 'left out'
+run 0 -i untyped.o
 expect '^ISA census: 4 instructions, 0 undecodable words skipped$'
 
 # --json carries the restriction and the skipped count.

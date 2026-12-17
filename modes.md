@@ -234,11 +234,31 @@ count bounds what the census could have missed.
 Otherwise the census reports presence, not requirement: other
 dispatched fast paths -- an ifunc choosing a function, or Go's
 hash/crc32 choosing its assembly -- count even though the binary runs
-without them. Treat small exotic
-tallies in a binary with many skipped words with suspicion -- string
-pools embedded in text sometimes decode as valid SVE or atomics -- and
-use `-v`, which prints up to four sample addresses per feature, to
-check a surprising tally in a disassembler before believing it.
+without them.
+
+Data in an executable section decodes as whatever it happens to
+encode, so the census leaves out what it can tell is data. The words a
+PC-relative literal load reads are a literal pool and are never
+counted. And where an ELF binary kept its `.symtab`, the words no
+symbol claims are counted only where control reaches them: where a
+branch or `adr` in counted code lands, or where counted code falls into
+a gap longer than alignment padding, up to the instruction control
+cannot run past. That keeps the helpers hand-written assembly leaves
+without a symbol (x264 has some 2,800 instructions of them) and drops
+padding, tables, and the header word ART puts before each compiled
+method -- which alone read as 42,271 SVE instructions in one app's
+`.odex`, none of them real. The census says how many words it left
+out, and `-A` counts every word:
+
+```
+  680042 words outside the function symbols left out: no branch reaches them (-A counts every word)
+```
+
+A stripped binary has no such map. Treat small exotic tallies in one
+with many skipped words with suspicion -- string pools embedded in text
+sometimes decode as valid SVE or atomics -- and use `-v`, which prints
+up to four sample addresses per feature, to check a surprising tally in
+a disassembler before believing it.
 
 When the binary carries function boundaries (Mach-O
 `LC_FUNCTION_STARTS`/`nlist`, ELF `.symtab`, or in a stripped ELF

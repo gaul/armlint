@@ -26086,6 +26086,89 @@ static void test_census(void)
 
     armlint_census_destroy(census);
 
+    // A literal pool is data: ldr d0, <pc+8> ; ret, then the double it
+    // loads, whose halves decode as an SVE2 ADDHNB and a BC.cond.
+    {
+        static const uint32_t words[] = {
+            0x5C000040u, 0xD65F03C0u, 0x45706276u, 0x54442D18u,
+        };
+        uint8_t lcode[sizeof(words)];
+        for (size_t k = 0; k < sizeof(words) / 4; k++) {
+            write_le32(&lcode[4 * k], words[k]);
+        }
+        census = armlint_census_create();
+        assert(census != NULL);
+        armlint_census_scan(census, g_handle, lcode, sizeof(lcode), 0x1000,
+            0, NULL, 0);
+        assert(armlint_census_instructions(census) == 2);
+        assert(armlint_census_skipped(census) == 0);
+        assert(armlint_census_feature_count(census, "SVE") == 0);
+        assert(armlint_census_feature_count(census, "HBC") == 0);
+        armlint_census_destroy(census);
+    }
+
+    // Claimed ranges: words outside them count only where control
+    // reaches. bl <word 4> ; ret are claimed, and the last word. The
+    // BL reaches ldadd ; b.eq <word 8> ; ret, whose branch reaches
+    // sdot ; ret; the zero word and the three data words between stay
+    // out.
+    {
+        static const uint32_t words[] = {
+            0x94000004u, 0xD65F03C0u, 0x00000000u, 0x45706276u,
+            0xB8210002u, 0x54000060u, 0xD65F03C0u, 0x45706276u,
+            0x4E829420u, 0xD65F03C0u, 0x45706276u, 0x0B010000u,
+        };
+        static const uint64_t claimed[] = { 0, 8, 44, 48 };
+        uint8_t ccode[sizeof(words)];
+        for (size_t k = 0; k < sizeof(words) / 4; k++) {
+            write_le32(&ccode[4 * k], words[k]);
+        }
+        census = armlint_census_create();
+        assert(census != NULL);
+        armlint_census_scan_claimed(census, g_handle, ccode, sizeof(ccode),
+            0x1000, 0, NULL, 0, claimed, 2);
+        assert(armlint_census_instructions(census) == 8);
+        assert(armlint_census_unclaimed(census) == 4);
+        assert(armlint_census_skipped(census) == 0);
+        assert(armlint_census_feature_count(census, "LSE") == 1);
+        assert(armlint_census_feature_count(census, "DotProd") == 1);
+        assert(armlint_census_feature_count(census, "SVE") == 0);
+        armlint_census_destroy(census);
+    }
+
+    // Falling into a gap: add (claimed) runs into ldadd ; ret, and the
+    // two data words after the RET stay out. A gap no longer than
+    // padding is not fallen into: the same ldadd ; ret between two
+    // claimed words.
+    {
+        static const uint32_t words[] = {
+            0x0B010000u, 0xB8210002u, 0xD65F03C0u, 0x45706276u,
+            0x45706276u, 0xD65F03C0u,
+        };
+        static const uint64_t fall[] = { 0, 4, 20, 24 };
+        static const uint64_t pad[] = { 0, 4, 12, 24 };
+        uint8_t fcode[sizeof(words)];
+        for (size_t k = 0; k < sizeof(words) / 4; k++) {
+            write_le32(&fcode[4 * k], words[k]);
+        }
+        census = armlint_census_create();
+        assert(census != NULL);
+        armlint_census_scan_claimed(census, g_handle, fcode, sizeof(fcode),
+            0x1000, 0, NULL, 0, fall, 2);
+        assert(armlint_census_instructions(census) == 4);
+        assert(armlint_census_unclaimed(census) == 2);
+        assert(armlint_census_feature_count(census, "LSE") == 1);
+        armlint_census_destroy(census);
+        census = armlint_census_create();
+        assert(census != NULL);
+        armlint_census_scan_claimed(census, g_handle, fcode, sizeof(fcode),
+            0x1000, 0, NULL, 0, pad, 2);
+        assert(armlint_census_unclaimed(census) == 2);
+        assert(armlint_census_feature_count(census, "LSE") == 0);
+        armlint_census_destroy(census);
+        assert(armlint_census_unclaimed(NULL) == 0);
+    }
+
     // An outline-atomics helper: adrp x16, <have_lse> ; ldrb w16,
     // [x16] ; cbz w16, <LL/SC> ; ldadd w1, w2, [x0] ; ret. Its LSE is
     // tallied apart and raises nothing; the same words testing another
