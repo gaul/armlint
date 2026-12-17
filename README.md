@@ -509,6 +509,7 @@ Commits that credit armlint, by project:
 * [Go](https://github.com/golang/go/search?q=armlint&type=commits)
 * [LLVM](https://github.com/llvm/llvm-project/search?q=armlint&type=commits)
 * [V8](https://github.com/v8/v8/search?q=armlint&type=commits)
+* [VIXL](https://gitlab.arm.com/runtimes/vixl/-/commits/main?search=armlint)
 * [WebKit (JavaScriptCore)](https://github.com/WebKit/WebKit/search?q=armlint&type=commits)
 
 ## References
