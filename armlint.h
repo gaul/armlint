@@ -244,6 +244,14 @@ void armlint_state_reset(armlint_state *state);
 // that disagree with the code (armlint_summary_set_unwind).
 #define ARMLINT_AUDIT_CORRECTNESS (1u << 19)
 
+// Fusion audit (-a fusion): a compare and the conditional branch that
+// reads it, kept apart by instructions that could as well stand
+// before the compare. Cores that fuse the pair into one operation do
+// so only when the two are adjacent. The rewrite is a reordering, the
+// same number of instructions, and what it gains depends on the core.
+// See check_split_fusion_pair.
+#define ARMLINT_AUDIT_FUSION (1u << 20)
+
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
 void armlint_state_set_features(armlint_state *state, unsigned features);
 
@@ -997,6 +1005,14 @@ bool check_pac_zero_disc_indirect(armlint_state *state, const cs_insn *insn,
 // audit)".
 bool check_imm_misfit_audit(armlint_state *state, const cs_insn *insn,
                             size_t offset, armlint_finding *out);
+
+// Fusion audit (opt-in, ARMLINT_AUDIT_FUSION / -a fusion): CMP, CMN
+// or TST (immediate or unshifted register), then one to three
+// instructions that neither touch the flags nor write a register the
+// compare reads, then the B.cond. The finding spans all of them and
+// carries no edits.
+bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out);
 
 // Constant audit (opt-in, ARMLINT_AUDIT_CONST / -a const): the
 // immediate-misfit audit's twin for the constants that encode. A

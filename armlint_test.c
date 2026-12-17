@@ -22709,6 +22709,88 @@ static armlint_finding const_audit_finding(const uint8_t *code,
     return f;
 }
 
+// The -a fusion audit (check_split_fusion_pair): a compare kept from
+// the B.cond that reads it by instructions that depend on neither.
+static const char *const kSplitFusion =
+    "compare split from its conditional branch (fusion audit)";
+
+static void test_split_fusion_pair(void)
+{
+    enum {
+        CMP = 0xEB01001Fu,      // cmp x0, x1
+        MOV9 = 0xAA0303E9u,     // mov x9, x3
+        MOV10 = 0xAA0403EAu,    // mov x10, x4
+        MOV11 = 0xAA0503EBu,    // mov x11, x5
+        MOV12 = 0xAA0603ECu,    // mov x12, x6
+        BLT = 0x5400004Bu,      // b.lt .+8
+        BLO = 0x54000043u,      // b.lo .+8
+        RET = 0xD65F03C0u,
+    };
+    static const struct {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        unsigned count;
+        const char *detail;
+    } cases[] = {
+        { { CMP, MOV9, BLT, RET }, 4, 1, 3,
+          "-> cmp x0, x1 directly before the b.lt: they fuse only when "
+          "adjacent" },
+        // tst w0, w1 and cmn x0, #4, the other two compares; a load
+        // between; three instructions between, the most reported.
+        { { 0x6A01001Fu, MOV9, BLT, RET }, 4, 1, 3,
+          "-> tst w0, w1 directly before the b.lt: they fuse only when "
+          "adjacent" },
+        { { 0xB100101Fu, MOV9, MOV10, MOV11, BLT, RET }, 6, 1, 5,
+          "-> cmn x0, #4 directly before the b.lt: they fuse only when "
+          "adjacent" },
+        // cmp sp, #16 with a register move between.
+        { { 0xF10043FFu, MOV9, BLO, RET }, 4, 1, 3,
+          "-> cmp sp, #0x10 directly before the b.lo: they fuse only "
+          "when adjacent" },
+        // Negatives. Adjacent already.
+        { { CMP, BLT, RET }, 3, 0, 0, NULL },
+        // Four between is past the window.
+        { { CMP, MOV9, MOV10, MOV11, MOV12, BLT, RET }, 7, 0, 0, NULL },
+        // add x1, x1, #1 writes what the compare reads, as does the
+        // writeback of ldr x1, [x2], #8.
+        { { CMP, 0x91000421u, BLT, RET }, 4, 0, 0, NULL },
+        { { CMP, 0xF8408441u, BLT, RET }, 4, 0, 0, NULL },
+        // csel, ccmp and mrs x9, nzcv read the flags.
+        { { CMP, 0x9A84B069u, BLT, RET }, 4, 0, 0, NULL },
+        { { CMP, 0xFA430040u, BLT, RET }, 4, 0, 0, NULL },
+        { { CMP, 0xD53B4209u, BLT, RET }, 4, 0, 0, NULL },
+        // cmp sp, #16 ; str x9, [sp, #-16]! moves SP.
+        { { 0xF10043FFu, 0xF81F0FE9u, BLO, RET }, 4, 0, 0, NULL },
+        // cmp x0, x1, lsl #2 is not a fused form.
+        { { 0xEB01081Fu, MOV9, BLT, RET }, 4, 0, 0, NULL },
+        // B.AL reads no flag; BC.cond is not the documented branch.
+        { { CMP, MOV9, 0x5400004Eu, RET }, 4, 0, 0, NULL },
+        { { CMP, MOV9, 0x5400005Bu, RET }, 4, 0, 0, NULL },
+        // A call between.
+        { { CMP, 0x94000002u, BLT, RET }, 4, 0, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[32];
+        for (unsigned k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4u * k], cases[i].words[k]);
+        }
+        size_t size = 4u * cases[i].n;
+        assert(run_named_features_check(code, size, ARMLINT_AUDIT_FUSION,
+                                        kSplitFusion) == cases[i].expect);
+        // Silent without the audit.
+        assert(run_named_features_check(code, size, 0, kSplitFusion) == 0);
+        if (cases[i].expect == 1) {
+            armlint_finding f;
+            assert(first_named_finding(code, size, ARMLINT_AUDIT_FUSION,
+                                       kSplitFusion, &f));
+            assert(f.start_offset == 0 && f.insn_count == cases[i].count);
+            assert(f.nedits == 0);
+            assert(strcmp(f.detail, cases[i].detail) == 0);
+        }
+    }
+}
+
 static void test_const_audit(void)
 {
     uint8_t code[16];
@@ -27149,6 +27231,9 @@ static const char *const kNoRewrite[] = {
     "address is signed",
     "unwind information finds a callee-saved register where the code did "
     "not store it",
+    // A reordering of the window's own instructions, with no
+    // instruction of armlint's writing to put in any slot.
+    "compare split from its conditional branch (fusion audit)",
     NULL,
 };
 
@@ -27353,6 +27438,7 @@ int main(void)
     test_pac_zero_disc();
     test_imm_audit();
     test_const_audit();
+    test_split_fusion_pair();
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();

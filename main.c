@@ -4885,7 +4885,7 @@ static const struct option_spec options[] = {
      "cmpbr, sha3 or fp16; v8 and spidermonkey name a JIT dump;\n"
      "aapcs64 says calls and returns follow the standard"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
-     "also run the pac, imm, const or correctness audit"},
+     "also run the pac, imm, const, correctness or fusion audit"},
     {OPT_SLICE, "-s", "--slice", "SLICE",
      "the slice of a universal binary: all, INDEX or NAME"},
     {OPT_LIBPATH, "-L", "--library-path", "DIR",
@@ -5071,9 +5071,11 @@ int main(int argc, char **argv)
                 g_features |= ARMLINT_AUDIT_CONST;
             } else if (strcmp(value, "correctness") == 0) {
                 g_features |= ARMLINT_AUDIT_CORRECTNESS;
+            } else if (strcmp(value, "fusion") == 0) {
+                g_features |= ARMLINT_AUDIT_FUSION;
             } else {
                 fprintf(stderr, "%s: unknown --enable audit '%s' "
-                    "(known: pac, imm, const, correctness)\n",
+                    "(known: pac, imm, const, correctness, fusion)\n",
                     argv[0], value);
                 return 2;
             }

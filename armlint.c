@@ -631,6 +631,18 @@ struct armlint_state {
     uint32_t bob_op;
     char bob_disasm[ARMLINT_FINDING_LINE_LEN];
 
+    // The fusion audit's window (-a fusion): a compare pending the
+    // conditional branch it would fuse with. fus_srcs is the GPRs the
+    // compare reads and fus_reads_sp whether it reads SP; fus_n counts
+    // the instructions seen since it, and fus_lines holds its text and
+    // then theirs.
+    bool fus_active;
+    size_t fus_offset;
+    uint32_t fus_srcs;
+    bool fus_reads_sp;
+    unsigned fus_n;
+    char fus_lines[ARMLINT_FINDING_LINES - 1][ARMLINT_FINDING_LINE_LEN];
+
     // CSET producer (CSINC Rd, ZR, ZR, cond; cond not AL/NV) pending a
     // consumer: CBZ/CBNZ or TBZ/TBNZ #0 of Rd (fold to B.cond -- the
     // deleting grade when Rd dies, the branch-only rebind otherwise),
@@ -3378,6 +3390,7 @@ bool armlint_flush(armlint_state *state, armlint_finding *out)
     state->pending_tb_active = false;
     state->cset_active = false;
     state->bob_active = false;
+    state->fus_active = false;
     state->rcc_active = false;
     state->crc_cset_active = false;
     state->crc_cmp_active = false;
@@ -31868,6 +31881,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_br_x30,
     check_branch_to_next,
     check_branch_over_branch,
+    check_split_fusion_pair,
     check_branch_decided,
     check_csel_decided,
     check_lse_rmw,
@@ -32426,6 +32440,159 @@ bool check_movprfx_pair(armlint_state *state, const cs_insn *insn,
             "%s %s", insn->mnemonic, insn->op_str);
     }
     return produced;
+}
+
+// === Fusion audit (-a fusion): a compare split from its branch ===
+//
+//   cmp   x0, x1            ->  mov   x9, x3
+//   mov   x9, x3                cmp   x0, x1
+//   b.lt  L                     b.lt  L
+//
+// Many cores decode a compare and the conditional branch that reads it
+// as one operation, but only when the two are adjacent. This reports
+// the pairs that an instruction or two keeps apart for no reason the
+// code shows: nothing between them reads or writes the flags, writes
+// a register the compare reads, or transfers control, so the compare
+// can move down to the branch, or what is between up above it, with
+// nothing else changed. The count of instructions is the same either
+// way, which is why this is an audit and not a fold.
+//
+// The compares are the ones LLVM's fusion model takes, CMP, CMN and
+// TST with an immediate or an unshifted register: the forms with a
+// shifted or extended register are not fused by the cores that
+// document the pair.
+
+// Whether `op` is such a compare: an ADDS, SUBS or ANDS that discards
+// its result, immediate or unshifted register. Sets the GPRs it reads
+// and whether it reads SP.
+static bool fus_decode_compare(uint32_t op, uint32_t *srcs, bool *reads_sp)
+{
+    if ((op & 0x1Fu) != 31u) {
+        return false;
+    }
+    unsigned rn = (op >> 5) & 0x1Fu;
+    unsigned rm = (op >> 16) & 0x1Fu;
+    *srcs = 0;
+    *reads_sp = false;
+    if ((op & 0x3F800000u) == 0x31000000u) {
+        // ADDS/SUBS (immediate): Rn = 31 is SP.
+        if (rn == 31u) {
+            *reads_sp = true;
+        } else {
+            *srcs = 1u << rn;
+        }
+        return true;
+    }
+    if ((op & 0x7F800000u) == 0x72000000u) {
+        // ANDS (immediate): Rn = 31 is the zero register.
+        if (rn != 31u) {
+            *srcs = 1u << rn;
+        }
+        return true;
+    }
+    if ((op & 0x3F200000u) == 0x2B000000u
+            || (op & 0x7F200000u) == 0x6A000000u) {
+        // ADDS/SUBS/ANDS (shifted register) with LSL #0, which is the
+        // plain register form. Either register at 31 is the zero
+        // register.
+        if ((op & 0x00C0FC00u) != 0) {
+            return false;
+        }
+        if (rn != 31u) {
+            *srcs |= 1u << rn;
+        }
+        if (rm != 31u) {
+            *srcs |= 1u << rm;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Whether the instruction can trade places with the pending compare:
+// it stays in line, leaves the flags alone, and writes nothing the
+// compare reads.
+static bool fus_independent(const armlint_state *state, const cs_insn *insn,
+                            uint32_t op)
+{
+    if (insn->detail == NULL || insn_is_control_transfer(op)
+            || lvn_ends_region(op)) {
+        return false;
+    }
+    liveness_t liv = classify_liveness(op);
+    if (liv != LIV_UNKNOWN || lvn_writes_nzcv(insn, op, liv)) {
+        return false;
+    }
+    if ((insn_gpr_write_mask(insn) & state->fus_srcs) != 0) {
+        return false;
+    }
+    return !(state->fus_reads_sp && insn_writes_sp(op));
+}
+
+bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
+                             size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_FUSION)) {
+        state->fus_active = false;
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    bool was_active = state->fus_active
+        && offset == state->fus_offset + 4u * (state->fus_n + 1u);
+    state->fus_active = false;
+
+    if (was_active) {
+        // B.cond under a condition that reads a flag. BC.cond is left
+        // out with the forms the fusion is not documented for.
+        if ((op & 0xFF000010u) == 0x54000000u && (op & 0xEu) != 0xEu) {
+            if (state->fus_n == 0) {
+                return false;       // adjacent already
+            }
+            out->name = "compare split from its conditional branch "
+                        "(fusion audit)";
+            out->start_offset = state->fus_offset;
+            out->insn_count = state->fus_n + 2u;
+            clear_finding_strings(out);
+            snprintf(out->detail, sizeof(out->detail),
+                "-> %.40s directly before the %s: they fuse only when "
+                "adjacent", state->fus_lines[0], insn->mnemonic);
+            for (unsigned i = 0; i <= state->fus_n; i++) {
+                snprintf(out->lines[i], sizeof(out->lines[i]), "%s",
+                    state->fus_lines[i]);
+            }
+            snprintf(out->lines[state->fus_n + 1u],
+                sizeof(out->lines[0]), "%s %s", insn->mnemonic,
+                insn->op_str);
+            return true;
+        }
+        // Anything else stays between the two, while the finding has a
+        // line left to show it on.
+        if (state->fus_n + 2u < ARMLINT_FINDING_LINES
+                && fus_independent(state, insn, op)) {
+            state->fus_n++;
+            snprintf(state->fus_lines[state->fus_n],
+                sizeof(state->fus_lines[0]), "%s %s", insn->mnemonic,
+                insn->op_str);
+            state->fus_active = true;
+            return false;
+        }
+    }
+
+    uint32_t srcs;
+    bool reads_sp;
+    if (fus_decode_compare(op, &srcs, &reads_sp)
+            && (strcmp(insn->mnemonic, "cmp") == 0
+                || strcmp(insn->mnemonic, "cmn") == 0
+                || strcmp(insn->mnemonic, "tst") == 0)) {
+        state->fus_active = true;
+        state->fus_offset = offset;
+        state->fus_srcs = srcs;
+        state->fus_reads_sp = reads_sp;
+        state->fus_n = 0;
+        snprintf(state->fus_lines[0], sizeof(state->fus_lines[0]),
+            "%s %s", insn->mnemonic, insn->op_str);
+    }
+    return false;
 }
 
 // === reads of what a call left undefined (-a correctness) ===

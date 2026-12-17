@@ -130,6 +130,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [unsigned LR spill; raw `br`/`blr`; zero-discriminator `braaz`/`blraaz`](analyses.md#pac-hygiene-audit--a-pac-auto-armed-on-arm64e) | audit-only review items (`-a pac`; auto-armed on arm64e) |
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value misses](analyses.md#immediate-misfit-audit--a-imm) | audit-only review items, tallied by value, the constants within one step of an immediate first (`-a imm`) |
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value fits, the register not proven dead](analyses.md#constant-audit--a-const) | audit-only review items, every site tallied by value (`-a const`) |
+| [`cmp`/`cmn`/`tst` kept from its `b.cond` by instructions that depend on neither: `cmp x0, x1 ; mov x9, x3 ; b.lt`](analyses.md#compare-split-from-its-conditional-branch--a-fusion) | audit-only review items: the pair fuses only when adjacent (`-a fusion`) |
 | [a load, store or store-exclusive whose register fields overlap: `ldr x0, [x0], #8`, `ldp x1, x1, [sp]`, `stxr w0, x0, [x1]`](analyses.md#unpredictable-register-overlap--a-correctness) | audit-only review items: the encoding is UNPREDICTABLE, and cores differ on it (`-a correctness`) |
 | [`movprfx` + an instruction it cannot prefix: another destination, the destination as a source too, another predicate or element size](analyses.md#movprfx-before-an-instruction-it-cannot-prefix--a-correctness) | audit-only review items: the pair is UNPREDICTABLE (`-a correctness`) |
 | [a call, then a read of what it does not preserve: the flags (`bl f ; b.eq`), or after `blr` a scratch register or the upper half of `v8`-`v15`](analyses.md#read-of-what-a-call-left-undefined--a-correctness) | audit-only review items: the value read is whatever the callee left (`-a correctness`; the registers also need `-m aapcs64`) |
@@ -201,6 +202,7 @@ described in [modes.md](modes.md):
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm---enable-imm) | materialized constants that miss their consumer's immediate encoding, by value: the renumbering worklist |
 | [`-a const`](modes.md#constant-audit--a-const---enable-const) | materialized constants their consumer could have taken as an immediate, by value |
 | [`-a correctness`](modes.md#audits--a---enable) | code suspected wrong: memory accesses that are UNPREDICTABLE because two register fields name one register, SVE `movprfx` before an instruction it cannot prefix, reads of flags or registers a call left undefined, load-exclusive/store-exclusive pairs that break the pairing rules, returns that leave the stack pointer, a callee-saved register or a signed return address wrong, and unwind tables that disagree with the code |
+| [`-a fusion`](modes.md#audits--a---enable) | a compare and its conditional branch kept apart by instructions that could stand before the compare; cores that fuse the pair need them adjacent |
 | [`-d`, `--duplicates`](modes.md#duplicate-code--d---duplicates) | functions that copy one another, exactly and up to constants |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | the constants `MOVZ`/`MOVK` chains build, and what they cost |
 
@@ -312,6 +314,7 @@ Mach-O, or universal/fat Mach-O) directly:
 ./armlint -a imm /bin/ls    # also audit the constants that miss an immediate
 ./armlint -a const jit.elf  # also audit the constants materialized needlessly
 ./armlint -a correctness jit.elf  # also report code that looks wrong
+./armlint -a fusion /bin/ls # also audit compares split from their branch
 ./armlint --json /bin/ls    # the findings as a JSON document keyed by address
 ```
 
@@ -332,7 +335,7 @@ next argument or joined with `=` (`--function=_main`).
 | `-c`, `--constants` | also report the constants MOVZ/MOVK chains build |
 | `--json` | the findings as a JSON document on stdout |
 | `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump; `aapcs64` says calls and returns follow the standard |
-| `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm` or `const` audit |
+| `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm`, `const`, `correctness` or `fusion` audit |
 | `-s SLICE`, `--slice SLICE` | the slice of a universal binary: `all`, INDEX or NAME |
 | `-L DIR`, `--library-path DIR` | with `-b`, find the libraries it loads in DIR (repeatable) and report their BTI and GCS markers |
 | `-h`, `--help` | print this table |

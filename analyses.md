@@ -5295,6 +5295,65 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   lsl #2`, `ldr w0, [x1, w2, uxtw #2]`) is outside all four classes,
   as it is for the folds.
 
+## compare split from its conditional branch (`-a fusion`)
+
+```
+cmp   x0, x1            ->  mov   x9, x3
+mov   x9, x3                cmp   x0, x1
+b.lt  L                     b.lt  L
+```
+
+Reported as "compare split from its conditional branch (fusion
+audit)", only under `-a fusion`.
+
+* Many cores decode a compare and the conditional branch that reads
+  it as one operation, one slot through rename and retire in place of
+  two. They do it only when the two instructions are adjacent. A
+  compare that an unrelated instruction separates from its branch
+  loses that, although nothing in the code needs the separation.
+* The finding is the compare, one to three instructions, and the
+  `b.cond`. Each instruction between must be able to trade places
+  with the compare:
+  * it neither reads nor writes the flags (the flag classifier's
+    answer, with Capstone asked for whatever that does not decode);
+  * it writes no register the compare reads, a writeback base
+    included, and does not move SP under a `cmp sp, #imm`;
+  * it is not a branch, a call, a return, an exception or a system
+    instruction other than `nop`, `bti`, a barrier or `mrs`.
+
+  It may read what the compare reads, load, store, or fault: the
+  compare has no effect but the flags, and they are the same on
+  either side of it.
+* No other branch may land between the compare and the `b.cond`, or
+  on the `b.cond`: the flags that path brings would be another
+  compare's.
+* The compares are `cmp`, `cmn` and `tst` with an immediate or an
+  unshifted register, which is the set LLVM's fusion model takes
+  (`isArithmeticBccPair` under `cmp-bcc-fusion`). A shifted or
+  extended register operand is not fused by the cores that document
+  the pair and is not reported. Nor is a flag-setting `adds`, `subs`
+  or `ands` that keeps its result, which fewer cores fuse, or a
+  `bc.cond`.
+* The rewrite moves the compare down to the branch, which is the same
+  as moving what is between them above it. The instruction count does
+  not change, and what the reordering gains depends on the core, so
+  this is an audit and not a fold. LLVM enables the fusion for
+  Cortex-A77, A78, A710, A715, A720, A725, X1 and X2, Neoverse V2,
+  every Apple core, Ampere1, A64FX and ThunderX2 and X3, and keeps the
+  pair together when tuning for one of them; its generic tuning does
+  not, and the scheduler is then free to hoist the compare.
+* The window is three instructions between, the most a finding has
+  lines to show.
+* The finding carries no edits: the rewrite is the window's own
+  instructions in another order.
+* Counts, with every `b.cond` in the binary beside them: 23,712 of
+  1,631,944 in librustc_driver (1.5%), 57 of 11,444 in `/bin/bash`,
+  24 of 8,228 in `ssh`, 21 of 15,179 in `dyld`, 365 of 227,312 in an
+  arm64 Linux kernel built by GCC 16.2 (0.2%), and 1 of 70,767 in
+  `go`.
+* Left out: the other fusion pairs, `cmp` + `csel`/`cset`, `aese` +
+  `aesmc` and `adrp` + `add`.
+
 ## UNPREDICTABLE register overlap (`-a correctness`)
 
 *Correctness audit: reported only under `-a correctness`.*
