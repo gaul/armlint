@@ -632,12 +632,14 @@ struct armlint_state {
     char bob_disasm[ARMLINT_FINDING_LINE_LEN];
 
     // The fusion audit's window (-a fusion): a compare pending the
-    // conditional branch it would fuse with. fus_srcs is the GPRs the
-    // compare reads and fus_reads_sp whether it reads SP; fus_n counts
+    // conditional branch or select it would fuse with. fus_op is its
+    // word, fus_srcs the GPRs it reads and fus_reads_sp whether it
+    // reads SP; fus_n counts
     // the instructions seen since it, and fus_lines holds its text and
     // then theirs.
     bool fus_active;
     size_t fus_offset;
+    uint32_t fus_op;
     uint32_t fus_srcs;
     bool fus_reads_sp;
     unsigned fus_n;
@@ -32461,6 +32463,14 @@ bool check_movprfx_pair(armlint_state *state, const cs_insn *insn,
 // TST with an immediate or an unshifted register: the forms with a
 // shifted or extended register are not fused by the cores that
 // document the pair.
+//
+//   cmp   w0, w1            ->  ldr   x9, [x2]
+//   ldr   x9, [x2]              cmp   w0, w1
+//   csel  w3, w4, w5, lt        csel  w3, w4, w5, lt
+//
+// A compare also fuses with a conditional select, on fewer cores and
+// in fewer forms: there the model takes CMP alone, with CSEL of the
+// compare's width or with CSET of either.
 
 // Whether `op` is such a compare: an ADDS, SUBS or ANDS that discards
 // its result, immediate or unshifted register. Sets the GPRs it reads
@@ -32544,12 +32554,29 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
     if (was_active) {
         // B.cond under a condition that reads a flag. BC.cond is left
         // out with the forms the fusion is not documented for.
+        const char *name = NULL;
         if ((op & 0xFF000010u) == 0x54000000u && (op & 0xEu) != 0xEu) {
+            name = "compare split from its conditional branch "
+                   "(fusion audit)";
+        }
+        // CSEL of the compare's width or CSET, after a CMP, under a
+        // condition that reads a flag. CSET is CSINC of the zero
+        // register with itself.
+        bool is_csel = (op & 0x7FE00C00u) == 0x1A800000u
+            && ((op ^ state->fus_op) >> 31) == 0;
+        bool is_cset = (op & 0x7FFF0FE0u) == 0x1A9F07E0u;
+        bool after_cmp = (state->fus_op & 0x7F800000u) == 0x71000000u
+            || (state->fus_op & 0x7F200000u) == 0x6B000000u;
+        if ((is_csel || is_cset) && after_cmp
+                && ((op >> 12) & 0xEu) != 0xEu) {
+            name = "compare split from its conditional select "
+                   "(fusion audit)";
+        }
+        if (name != NULL) {
             if (state->fus_n == 0) {
                 return false;       // adjacent already
             }
-            out->name = "compare split from its conditional branch "
-                        "(fusion audit)";
+            out->name = name;
             out->start_offset = state->fus_offset;
             out->insn_count = state->fus_n + 2u;
             clear_finding_strings(out);
@@ -32586,6 +32613,7 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
                 || strcmp(insn->mnemonic, "tst") == 0)) {
         state->fus_active = true;
         state->fus_offset = offset;
+        state->fus_op = op;
         state->fus_srcs = srcs;
         state->fus_reads_sp = reads_sp;
         state->fus_n = 0;

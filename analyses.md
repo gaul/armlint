@@ -5295,7 +5295,7 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   lsl #2`, `ldr w0, [x1, w2, uxtw #2]`) is outside all four classes,
   as it is for the folds.
 
-## compare split from its conditional branch (`-a fusion`)
+## compare split from its conditional branch or select (`-a fusion`)
 
 ```
 cmp   x0, x1            ->  mov   x9, x3
@@ -5303,7 +5303,14 @@ mov   x9, x3                cmp   x0, x1
 b.lt  L                     b.lt  L
 ```
 
+```
+cmp   w0, w1            ->  ldr   x9, [x2]
+ldr   x9, [x2]              cmp   w0, w1
+csel  w3, w4, w5, lt        csel  w3, w4, w5, lt
+```
+
 Reported as "compare split from its conditional branch (fusion
+audit)" and "compare split from its conditional select (fusion
 audit)", only under `-a fusion`.
 
 * Many cores decode a compare and the conditional branch that reads
@@ -5312,8 +5319,8 @@ audit)", only under `-a fusion`.
   compare that an unrelated instruction separates from its branch
   loses that, although nothing in the code needs the separation.
 * The finding is the compare, one to three instructions, and the
-  `b.cond`. Each instruction between must be able to trade places
-  with the compare:
+  `b.cond` or select. Each instruction between must be able to trade
+  places with the compare:
   * it neither reads nor writes the flags (the flag classifier's
     answer, with Capstone asked for whatever that does not decode);
   * it writes no register the compare reads, a writeback base
@@ -5334,6 +5341,17 @@ audit)", only under `-a fusion`.
   the pair and is not reported. Nor is a flag-setting `adds`, `subs`
   or `ands` that keeps its result, which fewer cores fuse, or a
   `bc.cond`.
+* A compare fuses with a conditional select as well, on fewer cores
+  and in fewer forms, and the second finding follows LLVM's model of
+  it (`isCmpCSelPair`, `isCmpCSetPair`): the compare is a `cmp`, not
+  a `cmn` or `tst`, and the select is a `csel` of the compare's
+  width or a `cset` of either. `csinc`, `csinv`, `csneg` and their
+  other aliases are not fused and not reported. Everything between
+  the two is held to the same conditions as before a branch; the
+  select stays where it is, so what it reads and writes does not
+  matter. LLVM enables these two for Cortex-A78, A710, A715, A720,
+  A725, X4 and X925, Neoverse N2, N3, V1, V2 and V3, and `csel`
+  alone for Apple cores from the A14 on.
 * The rewrite moves the compare down to the branch, which is the same
   as moving what is between them above it. The instruction count does
   not change, and what the reordering gains depends on the core, so
@@ -5351,8 +5369,12 @@ audit)", only under `-a fusion`.
   24 of 8,228 in `ssh`, 21 of 15,179 in `dyld`, 365 of 227,312 in an
   arm64 Linux kernel built by GCC 16.2 (0.2%), and 1 of 70,767 in
   `go`.
-* Left out: the other fusion pairs, `cmp` + `csel`/`cset`, `aese` +
-  `aesmc` and `adrp` + `add`.
+* Counts for the select, with every `csel` and `cset` beside them:
+  5,882 of 36,637 in the same kernel (16%), 2,866 of 269,900 in
+  librustc_driver (1.1%), 384 of 7,992 in `go`, 19 of 2,142 in
+  `/bin/bash`, 13 of 1,816 in `dyld` and 9 of 1,370 in `ssh`.
+* Left out: the other fusion pairs, `aese` + `aesmc` and `adrp` +
+  `add`.
 
 ## UNPREDICTABLE register overlap (`-a correctness`)
 

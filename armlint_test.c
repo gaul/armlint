@@ -22791,6 +22791,84 @@ static void test_split_fusion_pair(void)
     }
 }
 
+// The audit's other consumer: a CMP kept from the CSEL or CSET that
+// reads it.
+static const char *const kSplitFusionSelect =
+    "compare split from its conditional select (fusion audit)";
+
+static void test_split_fusion_select(void)
+{
+    enum {
+        CMPW = 0x6B01001Fu,     // cmp w0, w1
+        CMPX = 0xEB01001Fu,     // cmp x0, x1
+        MOV9 = 0xAA0303E9u,     // mov x9, x3
+        MOV10 = 0xAA0403EAu,    // mov x10, x4
+        CSELW = 0x1A85B083u,    // csel w3, w4, w5, lt
+        CSELX = 0x9A85B083u,    // csel x3, x4, x5, lt
+        CSETW = 0x1A9F97EEu,    // cset w14, hi
+        RET = 0xD65F03C0u,
+    };
+    static const struct {
+        uint32_t words[8];
+        unsigned n;
+        int expect;
+        unsigned count;
+        const char *detail;
+    } cases[] = {
+        { { CMPW, MOV9, CSELW, RET }, 4, 1, 3,
+          "-> cmp w0, w1 directly before the csel: they fuse only when "
+          "adjacent" },
+        { { CMPX, MOV9, MOV10, CSELX, RET }, 5, 1, 4,
+          "-> cmp x0, x1 directly before the csel: they fuse only when "
+          "adjacent" },
+        // CSET takes a compare of either width; cmp x0, #9 is the
+        // immediate form.
+        { { CMPX, MOV9, CSETW, RET }, 4, 1, 3,
+          "-> cmp x0, x1 directly before the cset: they fuse only when "
+          "adjacent" },
+        { { 0xF100241Fu, MOV9, CSETW, RET }, 4, 1, 3,
+          "-> cmp x0, #9 directly before the cset: they fuse only when "
+          "adjacent" },
+        // Negatives. Adjacent already.
+        { { CMPW, CSELW, RET }, 3, 0, 0, NULL },
+        // A CSEL of the other width than the compare.
+        { { CMPW, MOV9, CSELX, RET }, 4, 0, 0, NULL },
+        { { CMPX, MOV9, CSELW, RET }, 4, 0, 0, NULL },
+        // cmn x0, #4 and tst w0, w1 fuse with a branch only.
+        { { 0xB100101Fu, MOV9, CSELX, RET }, 4, 0, 0, NULL },
+        { { 0x6A01001Fu, MOV9, CSETW, RET }, 4, 0, 0, NULL },
+        // csinc x12, x13, x14, ge and csetm x17, lo are neither CSEL
+        // nor CSET; csel w3, w4, w5, al reads no flag.
+        { { CMPX, MOV9, 0x9A8EA5ACu, RET }, 4, 0, 0, NULL },
+        { { CMPX, MOV9, 0xDA9F23F1u, RET }, 4, 0, 0, NULL },
+        { { CMPW, MOV9, 0x1A85E083u, RET }, 4, 0, 0, NULL },
+        // add x1, x1, #1 writes what the compare reads.
+        { { CMPX, 0x91000421u, CSELX, RET }, 4, 0, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[32];
+        for (unsigned k = 0; k < cases[i].n; k++) {
+            write_le32(&code[4u * k], cases[i].words[k]);
+        }
+        size_t size = 4u * cases[i].n;
+        assert(run_named_features_check(code, size, ARMLINT_AUDIT_FUSION,
+                                        kSplitFusionSelect)
+               == cases[i].expect);
+        assert(run_named_features_check(code, size, ARMLINT_AUDIT_FUSION,
+                                        kSplitFusion) == 0);
+        assert(run_named_features_check(code, size, 0,
+                                        kSplitFusionSelect) == 0);
+        if (cases[i].expect == 1) {
+            armlint_finding f;
+            assert(first_named_finding(code, size, ARMLINT_AUDIT_FUSION,
+                                       kSplitFusionSelect, &f));
+            assert(f.start_offset == 0 && f.insn_count == cases[i].count);
+            assert(f.nedits == 0);
+            assert(strcmp(f.detail, cases[i].detail) == 0);
+        }
+    }
+}
+
 static void test_const_audit(void)
 {
     uint8_t code[16];
@@ -27234,6 +27312,7 @@ static const char *const kNoRewrite[] = {
     // A reordering of the window's own instructions, with no
     // instruction of armlint's writing to put in any slot.
     "compare split from its conditional branch (fusion audit)",
+    "compare split from its conditional select (fusion audit)",
     NULL,
 };
 
@@ -27439,6 +27518,7 @@ int main(void)
     test_imm_audit();
     test_const_audit();
     test_split_fusion_pair();
+    test_split_fusion_select();
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();

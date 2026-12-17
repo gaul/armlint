@@ -88,5 +88,38 @@ _main:
     cmp     x26, #3
     bl      9f
     b.vc    9f
+
+    // The select consumers: CSEL of the compare's width, and CSET.
+    cmp     w0, w1
+    ldr     x9, [x2]
+    csel    w3, w4, w5, lt
+    cmp     x6, #9
+    mov     x10, x11
+    add     x12, x13, #4
+    cset    w14, hi
+
+    // Negative: already adjacent.
+    cmp     x15, x16
+    csel    x17, x19, x20, eq
+
+    // Negative: only CMP fuses with a select, not CMN or TST.
+    cmn     x21, #2
+    mov     x22, x23
+    csel    x24, x25, x26, ne
+    tst     w27, #1
+    mov     x28, x2
+    cset    w8, ne
+
+    // Negative: a CSEL of the other width, and the selects that are
+    // not CSEL or CSET.
+    cmp     w0, w1
+    mov     x9, x3
+    csel    x3, x4, x5, lt
+    cmp     x6, x7
+    mov     x22, x11
+    csinc   x21, x13, x14, ge
+    cmp     x23, x24
+    mov     x15, x16
+    csetm   x25, lo
 9:
     ret
