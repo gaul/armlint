@@ -14440,6 +14440,82 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
     return defer_dead_mov(state, out, state->mov_rd);
 }
 
+// Detect a MOV of the sign bit feeding a plain ADD or SUB; see
+// armlint.h.
+bool check_mov_add_sub_sign_eor(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out)
+{
+    (void)offset;
+    if (insn->size != 4 || !state->mov_active) {
+        return false;
+    }
+
+    uint32_t op = insn_word(insn);
+    unsigned sf, rd, rn, rm;
+    bool is_sub, is_s;
+    if (!decode_add_sub_shifted_lsl0(op, &sf, &is_sub, &is_s,
+                                     &rd, &rn, &rm)) {
+        return false;
+    }
+    // The flags of a sum are not those of an exclusive OR, and a
+    // write to ZR is dead code.
+    if (is_s || rd == 31) {
+        return false;
+    }
+
+    // check_mov_add_sub_imm_fold's operand rules: SUB takes the
+    // constant only in Rm, and the surviving operand is neither ZR nor
+    // the constant register itself.
+    unsigned other;
+    if (is_sub) {
+        if (rm != state->mov_rd) {
+            return false;
+        }
+        other = rn;
+    } else if (rm == state->mov_rd) {
+        other = rn;
+    } else if (rn == state->mov_rd) {
+        other = rm;
+    } else {
+        return false;
+    }
+    if (other == 31 || other == state->mov_rd) {
+        return false;
+    }
+
+    // The constant as the ADD/SUB reads it: a W consumer reads an X
+    // chain's low half, and a W chain zero-extends into an X consumer
+    // (where 0x80000000 is not the sign bit).
+    unsigned width = sf ? 64u : 32u;
+    uint64_t sign = 1ull << (width - 1u);
+    if ((state->mov_value & width_mask(width)) != sign) {
+        return false;
+    }
+
+    char w_or_x = sf ? 'x' : 'w';
+    out->name = "MOV + ADD/SUB of the sign bit foldable to EOR";
+    out->start_offset = state->mov_start_offset;
+    out->insn_count = state->mov_insn_count + 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> eor %c%u, %c%u, #0x%" PRIx64,
+        w_or_x, rd, w_or_x, other, sign);
+    finding_rewrite_tail(out);
+
+    char chain_w_or_x = state->mov_is_64bit ? 'x' : 'w';
+    unsigned chain_n = render_mov_chain(state, out->lines, chain_w_or_x,
+        ARMLINT_FINDING_LINES - 1u);
+    snprintf(out->lines[chain_n], sizeof(out->lines[chain_n]),
+        "%s %s", insn->mnemonic, insn->op_str);
+
+    // The rewrite deletes the MOV: at once when the ADD/SUB overwrites
+    // the constant register, otherwise when it is proven dead.
+    if (rd == state->mov_rd) {
+        return true;
+    }
+    return defer_dead_mov(state, out, state->mov_rd);
+}
+
 // check_mov_add_pair_split's arithmetic: a load or store with a plain
 // immediate offset through RD, which holds a base plus OFF, as one
 // shifted ADD/SUB immediate and the access's own offset. The total
@@ -31718,6 +31794,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_udiv_strength_reduce,
     check_mov_add_sub_imm_fold,
     check_mov_add_sub_split,
+    check_mov_add_sub_sign_eor,
     check_mov_logic_imm_fold,
     check_mov_logic_known_bits,
     check_mov_cmp_branch_bvs,

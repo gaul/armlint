@@ -10250,6 +10250,51 @@ static void test_mov_add_sub_imm_fold(void)
     assert(run_reg_dead(code, 8, 8) == 0);
 }
 
+static void test_mov_add_sub_sign_eor(void)
+{
+    const char *name = "MOV + ADD/SUB of the sign bit foldable to EOR";
+    // mov w0, #0x80000000 ; mov x0, #0x8000000000000000 ;
+    // mov x0, #0x80000000. KILL overwrites x0.
+    enum {
+        MOV_W = 0x52B00000u, MOV_X = 0xD2F00000u, MOV_XLOW = 0xD2B00000u,
+        KILL = 0xD2800000u,
+    };
+    static const struct {
+        uint32_t words[3];
+        unsigned n;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // The coroutine shape: sub w0, w6, w0.
+        { { MOV_W, 0x4B0000C0u }, 2, 1, "-> eor w0, w6, #0x80000000" },
+        // add w1, w6, w0 and add w1, w0, w6, the constant dying later.
+        { { MOV_W, 0x0B0000C1u, KILL }, 3, 1,
+          "-> eor w1, w6, #0x80000000" },
+        { { MOV_W, 0x0B060001u, KILL }, 3, 1,
+          "-> eor w1, w6, #0x80000000" },
+        // sub x1, x6, x0 of the X sign bit.
+        { { MOV_X, 0xCB0000C1u, KILL }, 3, 1,
+          "-> eor x1, x6, #0x8000000000000000" },
+        // A W consumer reads an X chain's low half: add w1, w6, w0.
+        { { MOV_XLOW, 0x0B0000C1u, KILL }, 3, 1,
+          "-> eor w1, w6, #0x80000000" },
+        // Not with the constant still live.
+        { { MOV_W, 0x0B0000C1u, 0xD65F03C0u }, 3, 0, NULL },
+        // Not the flag-setting form (subs w1, w6, w0), nor the
+        // constant as the minuend (sub w1, w0, w6).
+        { { MOV_W, 0x6B0000C1u, KILL }, 3, 0, NULL },
+        { { MOV_W, 0x4B060001u, KILL }, 3, 0, NULL },
+        // 0x80000000 is not the sign bit of an X sum: add x1, x6, x0
+        // after the W MOV, and sub x1, x6, x0 after the low X one.
+        { { MOV_W, 0x8B0000C1u, KILL }, 3, 0, NULL },
+        { { MOV_XLOW, 0xCB0000C1u, KILL }, 3, 0, NULL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        check_word_case("mov_add_sub_sign_eor", i, name, cases[i].words,
+                        cases[i].n, cases[i].expect, cases[i].detail);
+    }
+}
+
 static void test_mov_add_sub_split(void)
 {
     const char *name = "MOV + ADD/SUB foldable to two immediate ADD/SUBs";
@@ -27194,6 +27239,7 @@ int main(void)
     test_udiv_strength_reduce();
     test_mov_add_sub_imm_fold();
     test_mov_add_sub_split();
+    test_mov_add_sub_sign_eor();
     test_mov_cmp_branch_bvs();
     test_mov_logic_imm_fold();
     test_mov_logic_imm_split();

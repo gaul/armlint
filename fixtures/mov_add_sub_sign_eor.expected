@@ -1,0 +1,21 @@
+MOV + ADD/SUB of the sign bit foldable to EOR at offset: 0x8 <_resume+0x8>: -> eor w0, w6, #0x80000000 (2 instructions)
+  movz w0, #0x8000, lsl #16
+  sub w0, w6, w0
+
+MOV + ADD/SUB of the sign bit foldable to EOR at offset: 0x18 <_add>: -> eor w0, w1, #0x80000000 (2 instructions)
+  movz w9, #0x8000, lsl #16
+  add w0, w1, w9
+
+MOV + ADD/SUB of the sign bit foldable to EOR at offset: 0x28 <_x64>: -> eor x0, x1, #0x8000000000000000 (2 instructions)
+  movz x9, #0x8000, lsl #48
+  sub x0, x1, x9
+
+Optimization opportunities by type:
+       3  MOV + ADD/SUB of the sign bit foldable to EOR
+
+Optimization opportunities by function:
+       1  _add
+       1  _resume
+       1  _x64
+
+3 optimization opportunities in 31 instructions

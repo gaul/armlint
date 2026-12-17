@@ -2780,6 +2780,29 @@ Throughout, `datasize` is the operand width in bits: 32 for the W-form,
   checks (the ADD/SUB chain fold +640, ADD + LDR +303). About 2% more
   scan time.
 
+## MOV + ADD/SUB of the sign bit foldable to EOR
+
+* `mov w0, #0x80000000 ; sub w0, w6, w0` instead of
+  `eor w0, w6, #0x80000000`. Adding or subtracting 2^(width-1) modulo
+  2^width changes the top bit and nothing else: no lower bit carries
+  into it, and its carry out is discarded. So the sum, the difference
+  and the exclusive OR are one value, and the sign bit is a bitmask
+  immediate where it is no ADD/SUB immediate.
+* **Where it comes from.** Kotlin compiles every suspend function to a
+  state machine that opens by testing the top bit of its `label` and
+  clearing it with `label -= Integer.MIN_VALUE`. ART's arm64 output
+  keeps the subtraction: 14,199 sites across the 73 apps of the F-Droid
+  corpus, 364M instructions.
+* **The shape.** ADD takes the constant in either operand and SUB in Rm
+  only. ADDS, SUBS, CMP and CMN are not matched: their flags are a
+  sum's. The constant is the one the consumer reads, so an X chain's
+  low half `0x80000000` folds a W ADD, and a W chain's `0x80000000`
+  does not fold an X one, where the sign bit is
+  `0x8000000000000000`.
+* **The proof.** The rewrite deletes the MOV, so the constant's
+  register must be dead: the finding emits at once when the ADD/SUB
+  overwrites it and otherwise waits for the forward liveness scan.
+
 ## MOV + CMP + B.EQ/NE against INT_MIN/INT_MAX foldable to B.VS/B.VC
 
 * `mov x8, #0x8000000000000000 ; cmp x0, x8 ; b.eq target` instead

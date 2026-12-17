@@ -1749,6 +1749,26 @@ bool check_mov_add_sub_imm_fold(armlint_state *state, const cs_insn *insn,
 bool check_mov_add_sub_split(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out);
 
+// Detect a plain ADD or SUB of a MOV-materialized sign bit, reported
+// as "MOV + ADD/SUB of the sign bit foldable to EOR":
+//
+//     mov w0, #0x80000000 ; sub w0, w6, w0  ->  eor w0, w6, #0x80000000
+//
+// Adding or subtracting 2^(width-1) modulo 2^width changes the top bit
+// and nothing else: no lower bit carries in, and the carry out is
+// discarded. The sign bit is a bitmask immediate, so the EOR needs no
+// register. The shape Kotlin's coroutine state machines leave in every
+// suspend function (`label -= Integer.MIN_VALUE`).
+//
+// ADD takes the constant in either operand, SUB in Rm only; ADDS and
+// SUBS are not matched, their flags being a sum's. The constant is the
+// one the consumer reads: 0x80000000 at W width (also as an X chain's
+// low half), 0x8000000000000000 at X. Emits at once when the ADD/SUB
+// overwrites the constant register and otherwise waits for
+// defer_dead_mov to prove it dead.
+bool check_mov_add_sub_sign_eor(armlint_state *state, const cs_insn *insn,
+                                size_t offset, armlint_finding *out);
+
 // Detect a logical shifted-register op (LSL #0) where one operand is
 // set by an immediately preceding MOV chain to a constant C, and the
 // constant the immediate form needs is a valid AArch64 bitmask
