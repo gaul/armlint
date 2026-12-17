@@ -5908,6 +5908,16 @@ static void insn_reg_access(const cs_insn *insn, int reg,
             && (int)((op >> 16) & 0x1Fu) == reg) {
         *reads = true;
     }
+
+    // PSEL selects a predicate element by a slice index: W12..W15,
+    // named by the two-bit Rv field, plus an immediate
+    // (`psel p0, p1, p8.b[w12, 0]`). Capstone 5 carries the register
+    // inside an SME index operand, which the loop above does not look
+    // into, and does not list it as read.
+    if ((op & 0xFF20C210u) == 0x25204000u
+            && (int)(12u + ((op >> 16) & 0x3u)) == reg) {
+        *reads = true;
+    }
 }
 
 // Register-liveness classification for the MOV #0 forward scan, parallel to

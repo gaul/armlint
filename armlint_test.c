@@ -10988,6 +10988,11 @@ static void test_dead_write(void)
         { { 0xD28000E3u, 0xF8230004u, 0xD2800103u }, 3, 0, NULL },
         { { 0xD2800020u, 0x91000800u }, 2, 0, NULL },
         { { 0x91002041u, 0xA9400C21u }, 2, 0, NULL },
+        // PSEL's slice index is a read: mov x12, #0 ;
+        // psel p0, p1, p8.b[w12, 0] ; mov x12, #4. With w13 as the
+        // index, x12 is dead.
+        { { 0xD280000Cu, 0x25244500u, 0xD280008Cu }, 3, 0, NULL },
+        { { 0xD280000Cu, 0x25254500u, 0xD280008Cu }, 3, 1, NULL },
         // Leaving straight-line code leaves it unproven: a conditional
         // branch (and BC.cond), a system call (x16 is its number on
         // Darwin), a system instruction.
