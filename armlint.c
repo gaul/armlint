@@ -5918,6 +5918,24 @@ static void insn_reg_access(const cs_insn *insn, int reg,
             && (int)(12u + ((op >> 16) & 0x3u)) == reg) {
         *reads = true;
     }
+
+    // The SME instructions that address ZA do so through a slice
+    // index register named by the two-bit field at bits 14:13:
+    // W12..W15 for a tile slice (`mova z0.b, p0/m, za0h.b[w12, 0]`,
+    // `ld1w {za1v.s[w13, 1]}, p0/z, [x0, x1, lsl #2]`,
+    // `ldr za[w12, 0], [x0]`) and W8..W11 for the SME2 array forms
+    // (`fmla za.s[w8, 0, vgx4], {z28.s - z31.s}, z4.s`). Capstone 5
+    // decodes the SME1 ones with the register inside an SME index
+    // operand and no read listed. These two halves of the SME
+    // encoding space hold every such form among others that have no
+    // index; claim a read of both candidates for all of them, which
+    // stops a scan and never proves a kill.
+    if ((op & 0xDE000000u) == 0xC0000000u) {
+        unsigned rv = (op >> 13) & 0x3u;
+        if ((int)(8u + rv) == reg || (int)(12u + rv) == reg) {
+            *reads = true;
+        }
+    }
 }
 
 // Register-liveness classification for the MOV #0 forward scan, parallel to

@@ -10993,6 +10993,21 @@ static void test_dead_write(void)
         // index, x12 is dead.
         { { 0xD280000Cu, 0x25244500u, 0xD280008Cu }, 3, 0, NULL },
         { { 0xD280000Cu, 0x25254500u, 0xD280008Cu }, 3, 1, NULL },
+        // So is an SME ZA slice index: between the same two MOVs,
+        // mova z0.b, p0/m, za0h.b[w12, 0] ; mova za0h.b[w12, 0],
+        // p0/m, z0.b ; ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1] ;
+        // ldr za[w12, 0], [x0]. And between two of x13,
+        // ld1w {za1v.s[w13, 1]}, p0/z, [x0, x1, lsl #2] ;
+        // str za[w13, 3], [x0, #3, mul vl]. (The SME2 array forms
+        // are not here: Capstone 5 does not decode them.)
+        { { 0xD280000Cu, 0xC0020000u, 0xD280008Cu }, 3, 0, NULL },
+        { { 0xD280000Cu, 0xC0000000u, 0xD280008Cu }, 3, 0, NULL },
+        { { 0xD280000Cu, 0xE0010000u, 0xD280008Cu }, 3, 0, NULL },
+        { { 0xD280000Cu, 0xE1000000u, 0xD280008Cu }, 3, 0, NULL },
+        { { 0xD280000Du, 0xE081A005u, 0xD280008Du }, 3, 0, NULL },
+        { { 0xD280000Du, 0xE1202003u, 0xD280008Du }, 3, 0, NULL },
+        // x13 is dead across the MOVA indexed by w12.
+        { { 0xD280000Du, 0xC0020000u, 0xD280008Du }, 3, 1, NULL },
         // Leaving straight-line code leaves it unproven: a conditional
         // branch (and BC.cond), a system call (x16 is its number on
         // Darwin), a system instruction.
