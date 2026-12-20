@@ -13,7 +13,9 @@ scans:
   * laid out back to back from 0x10000000 rather than at the JIT's
     addresses. A JIT reuses the memory of code it discards, so two
     objects of one dump can share an address, and a profile needs each
-    address to name one instruction.
+    address to name one instruction. Each object keeps its address
+    modulo 64, so what the JIT aligned -- a function's entry, a
+    literal pool's 8-byte entries -- is still aligned in the ELF.
 
 With --samples it also attributes a profile. The samples are lines of
 `perf script -F time,ip --ns` (other fields may precede the time); the
@@ -180,6 +182,7 @@ def layout(objects, keep):
     addr = BASE_ADDR
     for i in keep:
         o = objects[i]
+        addr += (o.addr - addr) % 64
         name = jitelf.unique_name(
             seen, jitelf.SANITIZE_RE.sub('_', o.name) or 'code')
         chunks.append(jitelf.Chunk(name, addr, bytearray(o.code)))
@@ -238,13 +241,13 @@ def selftest():
     chunks, addrs = layout(objects, sorted(hits))
     assert [(c.name, c.addr) for c in chunks] == [
         ('JS:_first_a.js:1:1', BASE_ADDR),
-        ('JS:_second_a.js:2:1', BASE_ADDR + 24)], chunks
+        ('JS:_second_a.js:2:1', BASE_ADDR + 64)], chunks
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, 'w')
         write_weights(path, hits, addrs, total)
         assert open(path).read() == (
-            'total 7\n0x10000004 1\n0x10000018 1\n0x1000001c 1\n'
-            '0x10000020 1\n')
+            'total 7\n0x10000004 1\n0x10000040 1\n0x10000044 1\n'
+            '0x10000048 1\n')
         jitelf.write_elf(chunks, os.path.join(d, 'out.elf'))
         elf = open(os.path.join(d, 'out.elf'), 'rb').read()
         assert elf[:4] == b'\x7fELF' and nop + nop + ret in elf
