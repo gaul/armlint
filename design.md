@@ -279,8 +279,8 @@ only knows them then. Section and symbol names are copied from the
 file verbatim, so a binary whose string tables are not UTF-8 yields
 strings that are not either. The exit status is unchanged, and a file
 the driver rejects leaves stdout empty rather than half a document.
-`--json` describes the lint scan alone: `-v`, `-i`, `-d`, `-c` and
-`-b` are separate reports whose output would interleave with it, and
+`--json` describes the lint scan alone: `-v`, `-i`, `-d`, `-c`, `-l`
+and `-b` are separate reports whose output would interleave with it, and
 the driver refuses the combination rather than choosing for the
 caller.
 

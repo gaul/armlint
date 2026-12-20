@@ -205,6 +205,7 @@ described in [modes.md](modes.md):
 | [`-a fusion`](modes.md#audits--a---enable) | a compare and its conditional branch or select kept apart by instructions that could stand before the compare; cores that fuse the pair need them adjacent |
 | [`-d`, `--duplicates`](modes.md#duplicate-code--d---duplicates) | functions that copy one another, exactly and up to constants |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | the constants `MOVZ`/`MOVK` chains build, and what they cost |
+| [`-l`, `--literals`](modes.md#literal-pools--l---literals) | the literal pools: their loads, entries, placement and alignment, the values pooled more than once, and the loads an immediate would replace |
 
 ## Compilation
 
@@ -311,6 +312,7 @@ Mach-O, or universal/fat Mach-O) directly:
 ./armlint -b libfoo.so      # also verify the BTI landing pads (ELF)
 ./armlint -d /bin/ls        # also report functions that copy one another
 ./armlint -c /bin/ls        # also report the constants MOVZ/MOVK chains build
+./armlint -l jit.elf        # also report the literal pools and their loads
 ./armlint -a imm /bin/ls    # also audit the constants that miss an immediate
 ./armlint -a const jit.elf  # also audit the constants materialized needlessly
 ./armlint -a correctness jit.elf  # also report code that looks wrong
@@ -333,6 +335,7 @@ next argument or joined with `=` (`--function=_main`).
 | `-i`, `--isa` | an ISA census in place of the lint scan |
 | `-d`, `--duplicates` | also report the functions that copy one another |
 | `-c`, `--constants` | also report the constants MOVZ/MOVK chains build |
+| `-l`, `--literals` | also report the literal pools and their loads |
 | `--json` | the findings as a JSON document on stdout |
 | `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump; `aapcs64` says calls and returns follow the standard |
 | `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm`, `const`, `correctness` or `fusion` audit |
@@ -458,8 +461,8 @@ The exit status follows the grep convention -- 0 for a clean scan, 1
 when any opportunity is found, 2 on a tool failure (a bad invocation,
 an unreadable or malformed file) -- so armlint can gate a compiler
 test suite and CI can tell a dirty scan from a broken run. `-b`
-findings set the exit status like any other; the `-i` census, `-d`
-and `-c` reports are informational and never set it.
+findings set the exit status like any other; the `-i` census, `-d`,
+`-c` and `-l` reports are informational and never set it.
 
 ## Design
 

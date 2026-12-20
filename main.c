@@ -2912,6 +2912,10 @@ static armlint_dedup *g_dedup = NULL;
 // Non-NULL under -c: scan_code tallies every range's constant chains,
 // and main prints the constant report last.
 static armlint_constants *g_constants = NULL;
+// Non-NULL under -l: scan_code tallies every range's literal loads and
+// the pools they read, and main prints the literal report after the
+// constant report.
+static armlint_literals *g_literals = NULL;
 
 // --json: the findings as a machine-readable stream, for a consumer
 // that joins them against something else keyed by address -- most
@@ -3564,6 +3568,20 @@ static int scan_code(FILE *f, const char *path, long base_offset,
     if (!read_at(f, base_offset, buf, aligned)) {
         fprintf(stderr, "%s: failed to read code at offset %ld\n",
             path, base_offset);
+        free(buf);
+        return -1;
+    }
+    // -l reads the pools, which sit between the functions as often as
+    // inside them, and an object's relocated entries: before either is
+    // masked. code_range is two uint64_t, the pairs it takes.
+    if (g_literals != NULL
+            && !armlint_literals_scan(g_literals, buf, aligned, vmaddr,
+                                      features,
+                                      restricted ? (const uint64_t *)keep
+                                                 : NULL,
+                                      restricted ? nkeep : 0,
+                                      g_func != NULL, relocs, nrelocs)) {
+        fprintf(stderr, "%s: failed to allocate the literal tables\n", path);
         free(buf);
         return -1;
     }
@@ -4845,6 +4863,7 @@ enum option_id {
     OPT_ISA,
     OPT_DUPLICATES,
     OPT_CONSTANTS,
+    OPT_LITERALS,
     OPT_JSON,
     OPT_ASSUME,
     OPT_ENABLE,
@@ -4876,6 +4895,8 @@ static const struct option_spec options[] = {
      "also report the functions that copy one another"},
     {OPT_CONSTANTS, "-c", "--constants", NULL,
      "also report the constants MOVZ/MOVK chains build"},
+    {OPT_LITERALS, "-l", "--literals", NULL,
+     "also report the literal pools and their loads"},
     {OPT_JSON, NULL, "--json", NULL,
      "the findings as a JSON document on stdout"},
     // "assume" rather than "feature" because not every value is one:
@@ -4948,6 +4969,7 @@ int main(int argc, char **argv)
     bool census = false;
     bool dedup = false;
     bool constants = false;
+    bool literals = false;
     for (int i = 1; i < argc; i++) {
         const char *value;
         const struct option_spec *o = option_match(argv[i], &value);
@@ -5002,6 +5024,11 @@ int main(int argc, char **argv)
             // Report the constants built by MOVZ/MOVN + MOVK chains,
             // and those a function builds more than once.
             constants = true;
+            break;
+        case OPT_LITERALS:
+            // Report the PC-relative literal loads, the pools they
+            // read, and the loads an immediate would replace.
+            literals = true;
             break;
         case OPT_JSON:
             // The findings as one JSON document on stdout, in place
@@ -5124,11 +5151,13 @@ int main(int argc, char **argv)
         return 2;
     }
     // --json owns stdout: --verbose would interleave per-finding text
-    // with the document, and the census, --duplicates, --constants and
-    // --bti are other reports.
-    if (g_json && (g_verbose || census || dedup || constants || g_bti)) {
+    // with the document, and the census, --duplicates, --constants,
+    // --literals and --bti are other reports.
+    if (g_json && (g_verbose || census || dedup || constants || literals
+                   || g_bti)) {
         fprintf(stderr, "%s: --json cannot be combined with --verbose, "
-            "--isa, --duplicates, --constants or --bti\n", argv[0]);
+            "--isa, --duplicates, --constants, --literals or --bti\n",
+            argv[0]);
         return 2;
     }
     g_json_path = path;
@@ -5224,6 +5253,16 @@ int main(int argc, char **argv)
         }
     }
 
+    // And the literal report.
+    if (literals) {
+        g_literals = armlint_literals_create();
+        if (g_literals == NULL) {
+            fprintf(stderr, "%s: failed to allocate the literal tables\n",
+                path);
+            goto out;
+        }
+    }
+
     int errors = -1;
     bool is_elf = memcmp(magic, ELFMAG, SELFMAG) == 0;
     if (is_elf) {
@@ -5274,11 +5313,12 @@ int main(int argc, char **argv)
                 "%" PRIu64 " bytes\n", g_func, g_func_sites,
                 g_func_sites == 1 ? "" : "s", g_func_bytes);
         }
-        if (g_dedup != NULL || g_constants != NULL) {
+        if (g_dedup != NULL || g_constants != NULL || g_literals != NULL) {
             printf("\n");
         }
         armlint_dedup_print(g_dedup, g_verbose);
         armlint_constants_print(g_constants, g_verbose);
+        armlint_literals_print(g_literals, g_verbose);
         if (g_bti) {
             bti_errors = check_elf_bti(f, path, file_size, g_verbose);
             if (bti_errors < 0) {
@@ -5316,6 +5356,7 @@ int main(int argc, char **argv)
         armlint_summary_print(g_summary);
         armlint_dedup_print(g_dedup, g_verbose);
         armlint_constants_print(g_constants, g_verbose);
+        armlint_literals_print(g_literals, g_verbose);
         if (g_bti) {
             bti_errors = check_elf_bti(f, path, file_size, g_verbose);
             if (bti_errors < 0) {
@@ -5352,6 +5393,7 @@ out:
     armlint_summary_destroy(g_summary);
     armlint_dedup_destroy(g_dedup);
     armlint_constants_destroy(g_constants);
+    armlint_literals_destroy(g_literals);
     if (capstone_open) {
         cs_close(&handle);
     }

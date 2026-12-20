@@ -27109,6 +27109,224 @@ static void test_constants(void)
     armlint_constants_destroy(NULL);
 }
 
+static armlint_literals *literals_of(const uint8_t *code, size_t len,
+                                     uint64_t base, unsigned features)
+{
+    armlint_literals *l = armlint_literals_create();
+    assert(l != NULL);
+    assert(armlint_literals_scan(l, code, len, base, features, NULL, 0,
+                                 false, NULL, 0));
+    return l;
+}
+
+static void test_literals(void)
+{
+    static uint8_t code[0x8000];
+    armlint_literal_tally t;
+
+    // One pool behind a branch the code falls into, read by every
+    // loading form but S and Q, and after it the loads that are not
+    // followed.
+    static const uint32_t pool[] = {
+        0x58000100u,    // 0x00 ldr x0, 0x20
+        0x580000E1u,    // 0x04 ldr x1, 0x20
+        0x18000102u,    // 0x08 ldr w2, 0x28
+        0x5C000103u,    // 0x0c ldr d3, 0x2c
+        0x98000125u,    // 0x10 ldrsw x5, 0x34
+        0x14000009u,    // 0x14 b 0x38
+        0xD503201Fu,    // 0x18 nop
+        0xD503201Fu,    // 0x1c nop
+        0x55667788u,    // 0x20 x: four move-wide instructions
+        0x11223344u,
+        0x0000002Au,    // 0x28 w: mov w2, #0x2a
+        0x00000000u,    // 0x2c d, misaligned: fmov d3, #1.5
+        0x3FF80000u,
+        0xFFFFFFF6u,    // 0x34 sw: mov x5, #-10
+        0xD65F03C0u,    // 0x38 ret
+        0x58FFFF26u,    // 0x3c ldr x6, 0x20
+        0xD8000040u,    // 0x40 prfm pldl1keep, 0x48
+        0x58000007u,    // 0x44 ldr x7, itself
+        0x58020008u,    // 0x48 ldr x8, past the range
+        0xD65F03C0u,    // 0x4c ret
+    };
+    write_words(code, pool, 20);
+    armlint_literals *l = literals_of(code, 0x50, 0x1000, 0);
+    assert(armlint_literals_words(l) == 20);
+    assert(armlint_literals_loads(l) == 8);
+    assert(armlint_literals_unresolved(l) == 1);
+    assert(armlint_literals_outside(l) == 1);
+    assert(armlint_literals_entries(l) == 4);
+    assert(armlint_literals_relocated(l) == 0);
+    assert(armlint_literals_pools(l) == 1);
+    assert(armlint_literals_bytes(l) == 24);
+    assert(armlint_literals_guarded(l, false) == 1);
+    assert(armlint_literals_guarded(l, true) == 1);
+    assert(armlint_literals_misaligned(l) == 1);
+    assert(armlint_literals_straddling(l) == 0);
+    assert(armlint_literals_values(l) == 4);
+    assert(armlint_literals_repeats(l, false) == 0);
+    assert(armlint_literals_foldable(l) == 3);
+    assert(armlint_literals_chains(l, 4) == 3);
+    assert(armlint_literals_chains(l, 2) == 0);
+    assert(armlint_literals_lookup(l, 8, 0x1122334455667788ull, 0, &t));
+    assert(t.entries == 1 && t.loads == 3);
+    assert(armlint_literals_lookup(l, 4, 0xFFFFFFF6u, 0, &t));
+    assert(t.entries == 1 && t.loads == 1);
+    assert(!armlint_literals_lookup(l, 8, 0x2Au, 0, &t));
+    assert(!armlint_literals_lookup(l, 2, 0x2Au, 0, &t));
+    // The same pool in another range repeats every value, none of them
+    // in its own pool. There the D entry is aligned and no entry lies
+    // across a line; 28 bytes on, the X entry does.
+    assert(armlint_literals_scan(l, code, 0x50, 0x2004, 0, NULL, 0, false,
+                                 NULL, 0));
+    assert(armlint_literals_values(l) == 4);
+    assert(armlint_literals_repeats(l, false) == 4);
+    assert(armlint_literals_repeats(l, true) == 0);
+    assert(armlint_literals_misaligned(l) == 2);
+    assert(armlint_literals_straddling(l) == 0);
+    assert(armlint_literals_scan(l, code, 0x50, 0x301c, 0, NULL, 0, false,
+                                 NULL, 0));
+    assert(armlint_literals_straddling(l) == 1);
+    armlint_literals_destroy(l);
+
+    // A value pooled twice in one pool, behind a branch nothing falls
+    // into. A relocation on the first entry makes it an address, and
+    // one on a load leaves the load unfollowed.
+    static const uint32_t twice[] = {
+        0x58000080u,    // 0x00 ldr x0, 0x10
+        0x580000A1u,    // 0x04 ldr x1, 0x18
+        0xD65F03C0u,    // 0x08 ret
+        0x14000005u,    // 0x0c b 0x20
+        0x00000000u,    // 0x10 x: mov x0, #0x123400000000
+        0x00001234u,
+        0x00000000u,    // 0x18 the same
+        0x00001234u,
+        0xD65F03C0u,    // 0x20 ret
+    };
+    memset(code, 0, sizeof(code));
+    write_words(code, twice, 9);
+    l = literals_of(code, 0x24, 0x1000, 0);
+    assert(armlint_literals_entries(l) == 2);
+    assert(armlint_literals_pools(l) == 1);
+    assert(armlint_literals_guarded(l, false) == 1);
+    assert(armlint_literals_guarded(l, true) == 0);
+    assert(armlint_literals_values(l) == 1);
+    assert(armlint_literals_repeats(l, false) == 1);
+    assert(armlint_literals_repeats(l, true) == 1);
+    assert(armlint_literals_foldable(l) == 2);
+    armlint_literals_destroy(l);
+    static const uint64_t entry_reloc[] = { 0x10 };
+    l = armlint_literals_create();
+    assert(armlint_literals_scan(l, code, 0x24, 0x1000, 0, NULL, 0, false,
+                                 entry_reloc, 1));
+    assert(armlint_literals_entries(l) == 2);
+    assert(armlint_literals_relocated(l) == 1);
+    assert(armlint_literals_values(l) == 1);
+    assert(armlint_literals_repeats(l, false) == 0);
+    assert(armlint_literals_foldable(l) == 1);
+    armlint_literals_destroy(l);
+    static const uint64_t load_reloc[] = { 0x04 };
+    l = armlint_literals_create();
+    assert(armlint_literals_scan(l, code, 0x24, 0x1000, 0, NULL, 0, false,
+                                 load_reloc, 1));
+    assert(armlint_literals_loads(l) == 2);
+    assert(armlint_literals_unresolved(l) == 1);
+    assert(armlint_literals_entries(l) == 1);
+    armlint_literals_destroy(l);
+
+    // Data decodes as a load: a word another load reads is not one,
+    // and neither is a word outside the claimed ranges.
+    static const uint32_t data[] = {
+        0x18000040u,    // 0x00 ldr w0, 0x08
+        0xD65F03C0u,    // 0x04 ret
+        0x18000020u,    // 0x08 data, reading as ldr w0, 0x0c
+        0x12345678u,
+    };
+    memset(code, 0, sizeof(code));
+    write_words(code, data, 4);
+    l = literals_of(code, 0x10, 0x1000, 0);
+    assert(armlint_literals_loads(l) == 1);
+    assert(armlint_literals_entries(l) == 1);
+    assert(armlint_literals_chains(l, 2) == 1);
+    armlint_literals_destroy(l);
+    static const uint32_t unclaimed[] = {
+        0xD65F03C0u,    // 0x00 ret
+        0x18000040u,    // 0x04 data, reading as ldr w0, 0x0c
+        0xD503201Fu,    // 0x08 nop
+        0xD65F03C0u,    // 0x0c ret
+    };
+    write_words(code, unclaimed, 4);
+    l = literals_of(code, 0x10, 0x1000, 0);
+    assert(armlint_literals_loads(l) == 1);
+    armlint_literals_destroy(l);
+    static const uint64_t claim[] = { 0x08, 0x10 };
+    for (int exact = 0; exact < 2; exact++) {
+        l = armlint_literals_create();
+        assert(armlint_literals_scan(l, code, 0x10, 0x1000, 0, claim, 1,
+                                     exact != 0, NULL, 0));
+        assert(armlint_literals_words(l) == 4);
+        assert(armlint_literals_loads(l) == 0);
+        armlint_literals_destroy(l);
+    }
+
+    // A V8 constant pool's marker and words are not loads under the
+    // feature; without it both read as one.
+    static const uint32_t v8[] = {
+        0x5800005Fu,    // 0x00 ldr xzr, .+8: 2 data words
+        0x18000040u,    // 0x04 data, reading as ldr w0, 0x0c
+        0x00000000u,
+        0xD65F03C0u,    // 0x0c ret
+    };
+    write_words(code, v8, 4);
+    l = literals_of(code, 0x10, 0x1000, ARMLINT_FEATURE_V8POOL);
+    assert(armlint_literals_loads(l) == 0);
+    armlint_literals_destroy(l);
+    l = literals_of(code, 0x10, 0x1000, 0);
+    assert(armlint_literals_loads(l) == 2);
+    armlint_literals_destroy(l);
+
+    // Enough distinct values to grow every table: 1200 loads, each of
+    // its own 4-byte entry.
+    memset(code, 0, sizeof(code));
+    for (unsigned i = 0; i < 1200; i++) {
+        write_le32(&code[4 * i], 0x18000000u | (1200u << 5));
+        write_le32(&code[4 * (1200 + i)], 0x00010000u + i);
+    }
+    l = literals_of(code, 4 * 2400, 0x1000, 0);
+    assert(armlint_literals_loads(l) == 1200);
+    assert(armlint_literals_values(l) == 1200);
+    assert(armlint_literals_pools(l) == 1);
+    assert(armlint_literals_bytes(l) == 4800);
+    // 0x10000 is a MOVZ and 0x10001 a bitmask immediate.
+    assert(armlint_literals_foldable(l) == 2);
+    assert(armlint_literals_chains(l, 2) == 1198);
+    assert(armlint_literals_lookup(l, 4, 0x00010000u + 1199, 0, &t));
+    assert(t.entries == 1 && t.loads == 1);
+    armlint_literals_destroy(l);
+
+    // NULL is accepted everywhere.
+    assert(armlint_literals_scan(NULL, code, 4, 0, 0, NULL, 0, false, NULL,
+                                 0));
+    assert(armlint_literals_words(NULL) == 0);
+    assert(armlint_literals_loads(NULL) == 0);
+    assert(armlint_literals_unresolved(NULL) == 0);
+    assert(armlint_literals_outside(NULL) == 0);
+    assert(armlint_literals_entries(NULL) == 0);
+    assert(armlint_literals_relocated(NULL) == 0);
+    assert(armlint_literals_pools(NULL) == 0);
+    assert(armlint_literals_bytes(NULL) == 0);
+    assert(armlint_literals_values(NULL) == 0);
+    assert(armlint_literals_repeats(NULL, false) == 0);
+    assert(armlint_literals_guarded(NULL, true) == 0);
+    assert(armlint_literals_misaligned(NULL) == 0);
+    assert(armlint_literals_straddling(NULL) == 0);
+    assert(armlint_literals_foldable(NULL) == 0);
+    assert(armlint_literals_chains(NULL, 2) == 0);
+    assert(!armlint_literals_lookup(NULL, 8, 0, 0, &t));
+    armlint_literals_print(NULL, true);
+    armlint_literals_destroy(NULL);
+}
+
 // check_instructions' per-finding callback, the skipped-bytes counter
 // and the symbol lookup the --json driver mode is built on.
 struct cb_rec {
@@ -27544,6 +27762,7 @@ int main(void)
     test_bti_landing();
     test_dedup();
     test_constants();
+    test_literals();
     edit_coverage();
 
     cs_close(&g_handle);

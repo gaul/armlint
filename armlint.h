@@ -4992,6 +4992,101 @@ bool armlint_constants_lookup(const armlint_constants *constants,
                               unsigned width, uint64_t value,
                               armlint_constant_tally *out);
 
+// === Literal pools ===
+//
+// A report on the data the code loads PC-relative: every LDR and LDRSW
+// (literal), the entries they read and the pools those form, and how
+// many of the loads an immediate would replace. It is the complement
+// of the constant chains: the constants the code keeps beside itself
+// rather than builds.
+//
+// A load is believed where control can be: in the claimed words, and
+// not in a word another load reads -- data decodes as a literal load
+// one time in 32. An entry is the bytes one or more loads read at one
+// address at one size, 4, 8 or 16; a pool is a run of adjacent entry
+// words. Entries are tallied by size and bits, so a value pooled at
+// two addresses counts twice, the second time as a repeat. Opaque;
+// NULL is accepted everywhere.
+typedef struct armlint_literals armlint_literals;
+
+armlint_literals *armlint_literals_create(void);
+void armlint_literals_destroy(armlint_literals *literals);
+
+// Tally the literal loads of inst[0..len) at base_addr. `claimed`
+// holds nclaimed (start, end) byte-offset pairs, end exclusive, as
+// armlint_census_scan_claimed takes them, and the loads are believed
+// in the words it would count; with `exact`, in those ranges and
+// nowhere else. None claims every word. relocs/nrelocs (sorted
+// ascending; NULL/0 for none) are the offsets of the words a
+// relocation patches in an object: such a load is not followed, and
+// such an entry holds no value. features is the ARMLINT_FEATURE_*
+// mask. Returns false when an allocation failed: the tallies of
+// earlier ranges survive, this range's may be incomplete.
+bool armlint_literals_scan(armlint_literals *literals,
+                           const uint8_t *inst, size_t len,
+                           uint64_t base_addr, unsigned features,
+                           const uint64_t *claimed, size_t nclaimed,
+                           bool exact,
+                           const uint64_t *relocs, size_t nrelocs);
+
+// Print the report: the loads by form, the pool data, how the entries
+// are shared, placed, branched over and aligned, what immediates would
+// replace, and the values loaded most. Verbose adds the addresses of
+// each value's first entries.
+void armlint_literals_print(const armlint_literals *literals, bool verbose);
+
+// Words scanned, and the believed loads among them: LDR and LDRSW,
+// not PRFM. Of those, the loads not followed to an entry: the ones a
+// relocation has yet to aim, and the ones reading past the range.
+uint64_t armlint_literals_words(const armlint_literals *literals);
+uint64_t armlint_literals_loads(const armlint_literals *literals);
+uint64_t armlint_literals_unresolved(const armlint_literals *literals);
+uint64_t armlint_literals_outside(const armlint_literals *literals);
+
+// The entries, those of them a relocation fills, the pools they form
+// and the bytes of those.
+size_t armlint_literals_entries(const armlint_literals *literals);
+size_t armlint_literals_relocated(const armlint_literals *literals);
+size_t armlint_literals_pools(const armlint_literals *literals);
+uint64_t armlint_literals_bytes(const armlint_literals *literals);
+
+// Distinct (size, bits) pairs pooled, and the entries past the first
+// of each: anywhere, or with same_pool in their own pool, where every
+// load was in reach of the first.
+size_t armlint_literals_values(const armlint_literals *literals);
+size_t armlint_literals_repeats(const armlint_literals *literals,
+                                bool same_pool);
+
+// Pools with an unconditional branch over them in the four words
+// before: pools amid code. With `entered`, those whose branch control
+// falls into, and so runs.
+size_t armlint_literals_guarded(const armlint_literals *literals,
+                                bool entered);
+
+// Entries of 8 or 16 bytes whose address is not a multiple of their
+// size, and those that lie across a 64-byte line.
+size_t armlint_literals_misaligned(const armlint_literals *literals);
+size_t armlint_literals_straddling(const armlint_literals *literals);
+
+// Loads one MOV, FMOV or MOVI immediate would replace -- the loads the
+// "LDR literal foldable" check reports -- and the other W and X loads
+// whose value a move-wide chain of 2, 3 or 4 instructions builds.
+uint64_t armlint_literals_foldable(const armlint_literals *literals);
+uint64_t armlint_literals_chains(const armlint_literals *literals,
+                                 unsigned instructions);
+
+// What one value cost, as armlint_literals_lookup reports it.
+typedef struct {
+    size_t entries;
+    uint64_t loads;
+} armlint_literal_tally;
+
+// The tally of the nbytes-byte value lo (hi its upper half at 16
+// bytes, else 0). False, with *out zeroed, when no entry holds it.
+bool armlint_literals_lookup(const armlint_literals *literals,
+                             unsigned nbytes, uint64_t lo, uint64_t hi,
+                             armlint_literal_tally *out);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

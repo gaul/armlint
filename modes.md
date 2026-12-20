@@ -831,9 +831,10 @@ rebuilt ones a share of the chain instructions.
 
 Limitations:
 
-* Only move-wide chains count. A constant loaded from a literal pool,
-  built by an `orr` + `movk` hybrid, or encoded in one instruction is
-  not counted.
+* Only move-wide chains count. A constant built by an `orr` + `movk`
+  hybrid or encoded in one instruction is not counted, and neither is
+  one loaded from a literal pool: [`-l`](#literal-pools--l---literals)
+  reports those.
 * A W chain zero-extends into its X register, so `w #0x1deb8` and
   `x #0x1deb8` leave the same register contents. They still count as
   two values, and a build of one does not make the other a rebuild.
@@ -845,4 +846,154 @@ Limitations:
   functions for its exports alone. A binary with no boundaries at all
   is one function per section, which makes every repeated value in a
   section a rebuild.
+* With `-s all`, every slice feeds one table.
+
+## Literal pools (`-l`, `--literals`)
+
+`armlint -l` adds a report on the data the code loads PC-relative:
+every `ldr` and `ldrsw` (literal), the entries they read, and the pools
+those entries form. It is the complement of [`-c`](#constant-chains--c---constants):
+the constants the code keeps beside itself instead of building them.
+
+An **entry** is the bytes that one or more loads read at one address
+at one size: 4, 8 or 16. A **pool** is a run of adjacent entry words.
+Entries are tallied by size and bits, so a value pooled at two
+addresses is two entries of one value, and the second is a repeat.
+
+```console
+$ ./armlint -l jit.elf
+Optimization opportunities by type:
+   ...
+
+Literal pools (-l): 16767493 words, 207095 literal loads (1.24%)
+  by form: ldr w 0, ldr x 197240, ldrsw 0, ldr s 2008, ldr d 536, ldr q 7311; prfm 0
+  not followed: 72 read outside their section, 0 await a relocation
+  pool data: 151325 entries in 41753 pools, 1227116 bytes (1.83% of the bytes scanned), the largest pool 3440 bytes
+  loads per entry: one 128750, two 11595, 3 or more 10980
+  placement: 207023 loads read forward, 0 backward; within 256 bytes 43571, 4KB 98502, 64KB 64950, 1MB 0
+  in the code's path: 14295 pools follow a branch over them, and control falls into 808 of those branches
+  alignment: 0 of 148083 8-byte and 1367 of 2457 16-byte entries not at a multiple of their size, 339 across a 64-byte line
+  values: 42148 distinct; 109177 entries (887844 bytes) repeat a value pooled elsewhere, 7512 (60096 bytes) one in their own pool
+  one instruction would build the value of 6186 loads (mov 6186, fmov 0, movi 0), freeing 6186 entries (49488 bytes)
+  a move-wide chain for the other w and x loads: 2 instructions 25299, 3 instructions 163909, 4 instructions 1846
+  most loaded values:
+       loads  entries  value
+       25272    25272  x #0xd4200000d4200000
+        4082     4082  x #0x373bf354a490
+   ...
+    (42128 more distinct values)
+```
+
+The lines, in order:
+
+* **by form**: the loads by the register they fill. `prfm` (literal)
+  is counted but is not a load.
+* **not followed**: loads whose entry the report cannot read. One
+  reads outside its own section. The other is an object's load whose
+  field the linker has yet to fill. Neither line prints when both
+  counts are zero.
+* **pool data**: the entries, the pools, and the bytes they take, as a
+  share of the bytes scanned. In an object, an entry that a relocation
+  fills holds an address the file does not have. It counts as an entry
+  and is left out of the values.
+* **loads per entry**: how many entries one load reads, how many two,
+  and how many three or more.
+* **placement**: which way each load reads, and how far. A literal
+  load reaches 1MB either way.
+* **in the code's path**: the pools with an unconditional branch over
+  them in the four words before. A pool at a function's end needs no
+  such branch. Where the word before the branch lets control through,
+  the branch runs every time that code does.
+* **alignment**: the 8- and 16-byte entries whose address is not a
+  multiple of their size, and those that lie across a 64-byte cache
+  line.
+* **values**: the distinct values, and the entries past the first of
+  each. A repeat elsewhere is a bound: the first copy may be out of
+  reach of the loads that read the second. A repeat in its own pool
+  is in reach of every load of that pool.
+* **one instruction would build**: the loads whose value a `mov`,
+  `fmov` or `movi` immediate encodes. These are the loads the
+  [literal-load fold](analyses.md#ldr-literal-foldable-to-movfmov-immediate)
+  reports. An entry is freed when every load of it folds.
+* **a move-wide chain**: for the other `w` and `x` loads, the length
+  of the `movz`/`movn` + `movk` chain that builds the value. Two
+  instructions take 8 bytes; the load takes 4 and its share of the
+  entry, and a cache access.
+* **most loaded values**: the top 20, by loads. A value prints as the
+  register class of its first load, and an `s` or `d` value that is a
+  normal number prints that number too. `-v` adds the addresses of a
+  value's first three entries.
+
+The loads are believed where control can be. With a `.symtab` those
+are the words the [census](#isa-census--i---isa) counts: the function
+symbols' ranges and the code a branch reaches outside them. The
+entries are read wherever they are, since a pool as often sits after a
+function's symbol as inside it. A word that another load reads is
+data and is never a load itself, and under `-m v8` a constant pool's
+marker and words are not loads. `-f` believes the loads of that
+function alone. Code with no literal load gets the first line only.
+
+Compiled code on Linux has no literal pools. GCC and clang put their
+constants in `.rodata` and address them with `adrp`, so every load
+below comes from hand-written assembly, a Go assembler, or a JIT.
+
+| input | words | literal loads | pool bytes |
+| --- | ---: | ---: | ---: |
+| Firefox libxul.so | 29,248,815 | 0 | 0 |
+| libLLVM.so.19.1 | 13,666,274 | 0 | 0 |
+| libclang-cpp.so.19.1 | 10,930,080 | 0 | 0 |
+| Chromium | 61,914,600 | 8 | 16 |
+| libavcodec.so.61 | 2,537,556 | 10 | 24 |
+| libcrypto.so.3 | 714,314 | 11 | 40 |
+| rpi-connect (Go) | 893,001 | 54 | 144 |
+| Linux `aes-neon-bs.ko` | 2,037 | 7 | 112 |
+| V8, perf jitdump (`-m v8`) | 26,941,130 | 923,752 (3.43%) | 4,036,180 (3.75%) |
+| SpiderMonkey, perf jitdump | 16,767,493 | 207,095 (1.24%) | 1,227,116 (1.83%) |
+
+The binaries are Debian 13's on a Raspberry Pi 5. Each jitdump row is
+the first 60,000 code objects of one run, converted by
+`tools/perfjit2elf.py`.
+
+* libcrypto's nine `ldr q` loads read two entries, among them the
+  XTS tweak constant `q #0x00000000000000870000000000000001`. Its
+  other two loads are data: the library is stripped, and the values
+  they read are a `bl` and a `str`.
+* `aes-neon-bs.ko` loads seven byte-shuffle masks for `tbl`, each
+  once, all backward: the pool precedes the code.
+* 80.7% of V8's entries repeat a value pooled elsewhere. 97,815 of
+  them, 19.4% of its pool bytes, repeat one that is already in their
+  own pool: `x #0x7eb300000da1` has 9,473 entries and 9,473 loads. V8
+  aligns every 8-byte entry, and puts all but 148 of its 48,608 pools
+  where no branch is needed. No value needs four move-wide
+  instructions, because its addresses fit in 48 bits.
+* SpiderMonkey's most loaded value is not a constant.
+  `x #0xd4200000d4200000` is two `brk #0` words: the target slot of an
+  `ldr x16, .+8 ; br x16` far jump, not yet filled in when the dump
+  was written. Those slots are 25,272 of its 151,325 entries.
+* SpiderMonkey puts pools in the code's path: 14,295 follow a branch
+  over them. Control falls into 808 of those branches; the rest
+  follow an instruction that control does not run past.
+* SpiderMonkey aligns its 16-byte entries to 8 bytes: 1,367 of 2,457
+  are not at a multiple of 16, and 339 lie across a cache line.
+* In both engines most loads read a 3-instruction value, a pointer.
+  A 2-instruction value is 357,760 of V8's loads and 25,299 of
+  SpiderMonkey's.
+
+Limitations:
+
+* A stripped binary has no function ranges, so the data in its text
+  decodes as a literal load one word in 32. Such a load shows as a
+  value that is an instruction, or as a load not followed.
+* A JIT's symbol covers the whole code object, tables included, and
+  a table word decodes as a load too. The V8 row's 270 `ldrsw` and
+  123 `prfm` are most likely that, against 922,815 `w` and `x` loads.
+* A 4-byte and an 8-byte load of one address are two entries.
+* Only an object's relocations are read. In a linked image, an entry
+  that a dynamic relocation fills counts with the bytes the file
+  holds.
+* The branch over a pool is looked for in the four words before it,
+  landing at most four words past it.
+* `tools/perfjit2elf.py` lays the code objects out back to back. It
+  keeps each address modulo 64, so the alignment line is right for
+  its output; a converter that does not would make it meaningless.
 * With `-s all`, every slice feeds one table.

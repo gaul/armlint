@@ -196,7 +196,7 @@ expect_err 'mutually exclusive'
 # Every option has a long name, which spells the same run as its
 # letter, with the value as the next argument or joined by '='.
 for pair in -v:--verbose -A:--all-bytes -i:--isa -d:--duplicates \
-        -c:--constants -b:--bti '-f g:--function g' '-f g:--function=g' \
+        -c:--constants -l:--literals -b:--bti '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
         '-s all:--slice all' '-s all:--slice=all'; do
@@ -218,6 +218,7 @@ done
 # on stderr and exits 2; an unknown value names the known ones.
 run 0 --help
 expect '^  -c, --constants'
+expect '^  -l, --literals'
 run 0 -h
 expect 'usage:'
 run 2
@@ -315,6 +316,63 @@ run 0 -i reloc.o
 expect '^ISA census: 10 instructions, 0 undecodable words skipped$'
 run 1 sized.o
 reject 'relocated words? excluded' "a relocation-free object masks nothing"
+
+# -l: one pool after the function it serves. Two loads share its X
+# entry, the W entry's value fits a MOV, and the entry holding g's
+# address is a relocation's placeholder: an entry, but no value. The
+# pool lies outside the function symbol and is read all the same, and
+# the data word past it that decodes as a literal load is not one.
+cat >"$T/pool.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:
+    ldr  x0, .Lwide
+    ldr  x1, .Lwide
+    ldr  w2, .Lsmall
+    ldr  x3, .Laddr
+    ret
+    .size f, . - f
+    .p2align 3
+.Lwide:
+    .quad 0x1122334455667788
+.Laddr:
+    .quad g
+.Lsmall:
+    .word 0x2a
+    .word 0x18000040
+    .word 0
+EOF
+assemble pool
+
+echo "literal pools:"
+# Beside the census, which finds nothing to exit 1 over.
+run 0 -i -l pool.o
+expect '^ISA census: '
+expect '^Literal pools \(-l\): 13 words, 4 literal loads \(30\.77%\)$'
+expect '^  by form: ldr w 1, ldr x 3, ldrsw 0, ldr s 0, ldr d 0, ldr q 0; prfm 0$'
+expect '^  pool data: 3 entries in 1 pools, 20 bytes \(38\.46% of the bytes scanned\), the largest pool 20 bytes$'
+expect '^  1 entry is filled by a relocation'
+expect '^  loads per entry: one 2, two 1, 3 or more 0$'
+expect '^  placement: 4 loads read forward, 0 backward; within 256 bytes 4, '
+expect '^  alignment: 0 of 2 8-byte and 0 of 0 16-byte entries '
+expect '^  values: 2 distinct; 0 entries '
+expect '^  one instruction would build the value of 1 loads \(mov 1, fmov 0, movi 0\), freeing 1 entries \(4 bytes\)$'
+expect '^  a move-wide chain for the other w and x loads: 2 instructions 0, 3 instructions 0, 4 instructions 2$'
+expect '^           2        1  x #0x1122334455667788$'
+reject 'not followed' "every load of pool.o reads its own section"
+run 0 -i -l -v pool.o
+expect '^           2        1  x #0x1122334455667788  at 0x18$'
+# Under -A the data word is believed, and reads past the section.
+run 0 -i -A -l pool.o
+expect '^Literal pools \(-l\): 13 words, 5 literal loads '
+expect '^  not followed: 1 read outside their section, 0 await a relocation$'
+# The report follows the lint's too, and code without a load gets one
+# line of it.
+run 1 -l sized.o
+expect '^       1  CSEL same-operand identity$'
+expect '^Literal pools \(-l\): 4 words, 0 literal loads \(0\.00%\)$'
+reject 'pool data'
 
 # The census's canary count in a linked Mach-O program, whose calls to
 # __stack_chk_fail go through a __stubs entry the indirect symbol

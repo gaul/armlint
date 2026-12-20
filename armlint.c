@@ -37135,3 +37135,782 @@ void armlint_constants_print(const armlint_constants *constants,
     const_print_ranking(constants, true, verbose);
     printf("\n");
 }
+
+// === Literal pools ===
+//
+// A range's believed literal loads are collected in address order,
+// then sorted by what they read, so that the loads of one entry become
+// a run. Each entry is tallied under its size and bits in an
+// open-addressed table.
+
+// Rows the ranking prints, and the sample addresses of each under -v.
+#define LIT_TOP 20
+#define LIT_SAMPLES 3
+
+// How many words before a pool its guard branch is looked for, and how
+// far past the pool's end that branch may land: a JIT puts a marker or
+// a header and padding between the branch and the first entry.
+#define LIT_GUARD_WORDS 4
+
+// The loading forms, in the order the report lists them.
+enum { LIT_W, LIT_X, LIT_SW, LIT_S, LIT_D, LIT_Q, LIT_FORMS };
+
+static const uint8_t lit_form_bytes[LIT_FORMS] = { 4, 8, 4, 4, 8, 16 };
+
+typedef struct {
+    size_t offset;              // of the load, in the range
+    size_t target;              // of the bytes it reads
+    uint8_t form;
+    uint8_t rt;
+} lit_load;
+
+typedef struct {
+    uint64_t lo, hi;
+    uint8_t nbytes;             // 0 marks a free slot
+    uint8_t form;               // of its first load
+    size_t entries;
+    uint64_t loads;
+    uint64_t sites[LIT_SAMPLES];    // its first entries
+} lit_value;
+
+// An entry's value, while its pool is open.
+typedef struct {
+    uint64_t lo, hi;
+    unsigned nbytes;
+} lit_bits;
+
+struct armlint_literals {
+    uint64_t words;
+    uint64_t loads;
+    uint64_t forms[LIT_FORMS];
+    uint64_t prefetches;
+    uint64_t unresolved;        // loads a relocation has yet to aim
+    uint64_t outside;           // loads reading past the range
+    size_t entries;
+    size_t relocated;           // entries a relocation fills
+    size_t pools;
+    uint64_t bytes;
+    uint64_t largest;           // pool, in bytes
+    size_t guarded;             // pools a branch just before jumps over
+    size_t entered;             // of those, branches control falls into
+    size_t shared[3];           // entries with 1, 2, 3 or more loads
+    uint64_t forward, backward;
+    uint64_t reach[4];          // loads within 256B, 4KB, 64KB, 1MB
+    // Entries of 8 and of 16 bytes: how many, how many not at a
+    // multiple of their size, and how many across a 64-byte line.
+    size_t wide[2];
+    size_t misaligned[2];
+    size_t straddling;
+    size_t repeats;             // entries past the first of their value
+    uint64_t repeat_bytes;
+    size_t pool_repeats;        // past the first in their own pool
+    uint64_t pool_repeat_bytes;
+    uint64_t fold[3];           // loads MOV, FMOV, MOVI would replace
+    size_t freed;               // entries whose every load folds
+    uint64_t freed_bytes;
+    uint64_t chain[3];          // W and X loads worth 2, 3, 4 moves
+
+    lit_value *values;
+    size_t nvalues;
+    size_t values_cap;          // a power of two
+
+    // Scratch: the loads of the range being scanned, and the values
+    // of the pool being walked.
+    lit_load *range_loads;
+    size_t range_loads_cap;
+    lit_bits *pool_bits;
+    size_t pool_bits_cap;
+};
+
+armlint_literals *armlint_literals_create(void)
+{
+    return calloc(1, sizeof(struct armlint_literals));
+}
+
+void armlint_literals_destroy(armlint_literals *literals)
+{
+    if (literals == NULL) {
+        return;
+    }
+    free(literals->values);
+    free(literals->range_loads);
+    free(literals->pool_bits);
+    free(literals);
+}
+
+uint64_t armlint_literals_words(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->words;
+}
+
+uint64_t armlint_literals_loads(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->loads;
+}
+
+uint64_t armlint_literals_unresolved(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->unresolved;
+}
+
+uint64_t armlint_literals_outside(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->outside;
+}
+
+size_t armlint_literals_entries(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->entries;
+}
+
+size_t armlint_literals_relocated(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->relocated;
+}
+
+size_t armlint_literals_pools(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->pools;
+}
+
+uint64_t armlint_literals_bytes(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->bytes;
+}
+
+size_t armlint_literals_values(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->nvalues;
+}
+
+size_t armlint_literals_repeats(const armlint_literals *literals,
+                                bool same_pool)
+{
+    return literals == NULL ? 0
+        : same_pool ? literals->pool_repeats : literals->repeats;
+}
+
+size_t armlint_literals_guarded(const armlint_literals *literals,
+                                bool entered)
+{
+    return literals == NULL ? 0
+        : entered ? literals->entered : literals->guarded;
+}
+
+size_t armlint_literals_misaligned(const armlint_literals *literals)
+{
+    return literals == NULL ? 0
+        : literals->misaligned[0] + literals->misaligned[1];
+}
+
+size_t armlint_literals_straddling(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->straddling;
+}
+
+uint64_t armlint_literals_foldable(const armlint_literals *literals)
+{
+    return literals == NULL ? 0
+        : literals->fold[0] + literals->fold[1] + literals->fold[2];
+}
+
+uint64_t armlint_literals_chains(const armlint_literals *literals,
+                                 unsigned instructions)
+{
+    return literals == NULL || instructions < 2 || instructions > 4 ? 0
+        : literals->chain[instructions - 2];
+}
+
+// The slot for (nbytes, lo, hi) in a table of cap slots: the one
+// holding it, or the first free one along its probe sequence. The
+// caller keeps the table under half full.
+static lit_value *lit_value_slot(lit_value *table, size_t cap,
+                                 unsigned nbytes, uint64_t lo, uint64_t hi)
+{
+    size_t j = (size_t)fmix64(lo + fmix64(hi + nbytes)) & (cap - 1);
+    for (;;) {
+        lit_value *e = &table[j];
+        if (e->nbytes == 0
+                || (e->nbytes == nbytes && e->lo == lo && e->hi == hi)) {
+            return e;
+        }
+        j = (j + 1) & (cap - 1);
+    }
+}
+
+static bool lit_values_grow(armlint_literals *literals)
+{
+    size_t cap = literals->values_cap == 0 ? 1024 : literals->values_cap * 2;
+    lit_value *table = calloc(cap, sizeof(*table));
+    if (table == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < literals->values_cap; i++) {
+        const lit_value *e = &literals->values[i];
+        if (e->nbytes != 0) {
+            *lit_value_slot(table, cap, e->nbytes, e->lo, e->hi) = *e;
+        }
+    }
+    free(literals->values);
+    literals->values = table;
+    literals->values_cap = cap;
+    return true;
+}
+
+bool armlint_literals_lookup(const armlint_literals *literals,
+                             unsigned nbytes, uint64_t lo, uint64_t hi,
+                             armlint_literal_tally *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (literals == NULL || literals->values_cap == 0
+            || (nbytes != 4 && nbytes != 8 && nbytes != 16)) {
+        return false;
+    }
+    const lit_value *e = lit_value_slot(literals->values,
+        literals->values_cap, nbytes, lo, hi);
+    if (e->nbytes == 0) {
+        return false;
+    }
+    out->entries = e->entries;
+    out->loads = e->loads;
+    return true;
+}
+
+// What they read, then how much of it, then address: the loads of one
+// entry become a run, first load first.
+static int lit_load_cmp(const void *a, const void *b)
+{
+    const lit_load *x = a;
+    const lit_load *y = b;
+    if (x->target != y->target) {
+        return x->target < y->target ? -1 : 1;
+    }
+    unsigned xn = lit_form_bytes[x->form];
+    unsigned yn = lit_form_bytes[y->form];
+    if (xn != yn) {
+        return xn < yn ? -1 : 1;
+    }
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+static int lit_bits_cmp(const void *a, const void *b)
+{
+    const lit_bits *x = a;
+    const lit_bits *y = b;
+    if (x->nbytes != y->nbytes) {
+        return x->nbytes < y->nbytes ? -1 : 1;
+    }
+    if (x->hi != y->hi) {
+        return x->hi < y->hi ? -1 : 1;
+    }
+    return x->lo < y->lo ? -1 : x->lo > y->lo;
+}
+
+// Close a pool of n values: every value past the first of its kind is
+// a repeat no load needed, each load being in reach of the first.
+static void lit_pool_close(armlint_literals *literals, size_t n)
+{
+    lit_bits *v = literals->pool_bits;
+    if (n > 1) {
+        qsort(v, n, sizeof(*v), lit_bits_cmp);
+    }
+    for (size_t i = 1; i < n; i++) {
+        if (lit_bits_cmp(&v[i - 1], &v[i]) == 0) {
+            literals->pool_repeats++;
+            literals->pool_repeat_bytes += v[i].nbytes;
+        }
+    }
+}
+
+// Whether a relocation patches any word of [offset, offset + nbytes).
+// relocs is sorted ascending.
+static bool lit_relocated(const uint64_t *relocs, size_t nrelocs,
+                          size_t offset, unsigned nbytes)
+{
+    size_t lo = 0;
+    size_t hi = nrelocs;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (relocs[mid] + 4 <= offset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < nrelocs && relocs[lo] < offset + nbytes;
+}
+
+// The instructions the shortest MOVZ/MOVN + MOVK chain building v
+// takes: one MOVK for each halfword the opening move leaves wrong.
+static unsigned lit_chain_length(uint64_t v, bool is_64)
+{
+    if (mov_imm_encodable(v, is_64)) {
+        return 1;
+    }
+    unsigned hws = is_64 ? 4u : 2u;
+    unsigned zeros = 0;
+    unsigned ones = 0;
+    for (unsigned i = 0; i < hws; i++) {
+        unsigned hw = (unsigned)(v >> (16u * i)) & 0xFFFFu;
+        zeros += hw == 0;
+        ones += hw == 0xFFFFu;
+    }
+    return hws - (zeros > ones ? zeros : ones);
+}
+
+// What would build the value a load reads, as check_ldr_literal_const
+// judges it: 1 a MOV immediate, 2 an FMOV immediate, 3 a MOVI or MVNI,
+// 0 none of them. For a W or X load that takes more, *chain is the
+// length of its move-wide chain.
+static unsigned lit_fold(const lit_load *ld, uint64_t lo, uint64_t hi,
+                         unsigned features, unsigned *chain)
+{
+    *chain = 0;
+    if (ld->form == LIT_Q) {
+        char spelling[64];
+        return lo == hi && q_movi_spelling(lo, ld->rt, spelling,
+                                           sizeof(spelling)) ? 3 : 0;
+    }
+    if (ld->form == LIT_S || ld->form == LIT_D) {
+        return fp8_encodable(lo, ld->form == LIT_D) ? 2 : 0;
+    }
+    if (ld->rt == 31) {
+        return 0;                       // a discarded load
+    }
+    bool is_64 = ld->form != LIT_W;
+    if (ld->form == LIT_SW) {
+        lo = (uint64_t)(int64_t)(int32_t)(uint32_t)lo;
+    }
+    // Ion patches a pointer over each all-ones literal of a
+    // SpiderMonkey dump: the pooled value is not what the code runs
+    // with.
+    if ((features & ARMLINT_FEATURE_SMPATCH) != 0 && ld->form == LIT_X
+            && lo == UINT64_MAX) {
+        return 0;
+    }
+    unsigned n = lit_chain_length(lo, is_64);
+    if (n == 1) {
+        return 1;
+    }
+    *chain = n;
+    return 0;
+}
+
+bool armlint_literals_scan(armlint_literals *literals,
+                           const uint8_t *inst, size_t len,
+                           uint64_t base_addr, unsigned features,
+                           const uint64_t *claimed, size_t nclaimed,
+                           bool exact,
+                           const uint64_t *relocs, size_t nrelocs)
+{
+    if (literals == NULL) {
+        return true;
+    }
+    size_t nwords = len / 4;
+    if (nwords == 0) {
+        return true;
+    }
+    len = nwords * 4;
+    literals->words += nwords;
+
+    // The words whose loads are believed. Data decodes as a literal
+    // load one time in 32, so the loads are taken as the census takes
+    // them: from the claimed words, less the words another load reads.
+    size_t bytes = len / 32 + 1;
+    uint8_t *allow = NULL;
+    uint8_t *skip = calloc(bytes, 1);
+    uint8_t *data = calloc(bytes, 1);
+    uint8_t *lit = calloc(bytes, 1);
+    bool ok = skip != NULL && data != NULL && lit != NULL;
+    if (ok && nclaimed != 0) {
+        if (exact) {
+            allow = calloc(bytes, 1);
+            for (size_t k = 0; allow != NULL && k < nclaimed; k++) {
+                uint64_t start = claimed[2 * k] / 4;
+                uint64_t end = (claimed[2 * k + 1] + 3) / 4;
+                for (uint64_t i = start; i < end && i < nwords; i++) {
+                    census_bit_set(allow, (size_t)i);
+                }
+            }
+        } else {
+            allow = census_claim(inst, len, claimed, nclaimed);
+        }
+        ok = allow != NULL;
+    }
+    if (ok) {
+        // A V8 pool's marker is a load to XZR that reads nothing, and
+        // its words are data whatever they decode as.
+        for (size_t o = 0; o + 4 <= len; ) {
+            size_t pool = v8pool_skip_bytes(features, inst + o, len - o);
+            for (size_t k = 0; k < pool / 4; k++) {
+                census_bit_set(skip, o / 4 + k);
+            }
+            o += pool != 0 ? pool : 4;
+        }
+        census_mark_literals(inst, len, allow, skip, data);
+        for (size_t i = 0; i < bytes; i++) {
+            data[i] |= skip[i];
+        }
+    }
+
+    size_t nloads = 0;
+    for (size_t i = 0; ok && i < nwords; i++) {
+        uint32_t w = census_word(inst, i);
+        // LDR (literal): opc 011 V 00 imm19 Rt.
+        if ((w & 0x3B000000u) != 0x18000000u
+                || !census_source(allow, data, i)) {
+            continue;
+        }
+        unsigned opc = w >> 30;
+        bool simd = (w >> 26) & 1u;
+        if (opc == 3u) {
+            literals->prefetches += !simd;      // PRFM, or unallocated
+            continue;
+        }
+        unsigned form = simd ? LIT_S + opc
+            : opc == 0u ? LIT_W : opc == 1u ? LIT_X : LIT_SW;
+        unsigned nbytes = lit_form_bytes[form];
+        literals->loads++;
+        literals->forms[form]++;
+        int64_t off = (int64_t)((w >> 5) & 0x7FFFFu);
+        if (off & 0x40000) {
+            off -= 0x80000;
+        }
+        // A load reading its own word is an object's, its field left
+        // for the linker.
+        if (off == 0 || lit_relocated(relocs, nrelocs, i * 4, 4)) {
+            literals->unresolved++;
+            continue;
+        }
+        int64_t t = ((int64_t)i + off) * 4;
+        if (t < 0 || (uint64_t)t + nbytes > len) {
+            literals->outside++;
+            continue;
+        }
+        if (nloads == literals->range_loads_cap) {
+            size_t cap = literals->range_loads_cap == 0
+                ? 256 : literals->range_loads_cap * 2;
+            lit_load *grown = realloc(literals->range_loads,
+                                      cap * sizeof(*grown));
+            if (grown == NULL) {
+                ok = false;
+                break;
+            }
+            literals->range_loads = grown;
+            literals->range_loads_cap = cap;
+        }
+        lit_load *ld = &literals->range_loads[nloads++];
+        ld->offset = i * 4;
+        ld->target = (size_t)t;
+        ld->form = (uint8_t)form;
+        ld->rt = (uint8_t)(w & 0x1Fu);
+
+        for (unsigned k = 0; k < nbytes / 4; k++) {
+            census_bit_set(lit, (size_t)t / 4 + k);
+        }
+        uint64_t distance = (uint64_t)(off < 0 ? -off : off) * 4;
+        literals->forward += off > 0;
+        literals->backward += off < 0;
+        literals->reach[distance <= 256 ? 0 : distance <= 4096 ? 1
+                        : distance <= 65536 ? 2 : 3]++;
+    }
+
+    // The pools: runs of words some load reads. A pool amid code has
+    // a branch over it; where the word before that branch lets control
+    // past, the branch runs each time the code does.
+    for (size_t i = 0; ok && i < nwords; ) {
+        if (!census_bit(lit, i)) {
+            i++;
+            continue;
+        }
+        size_t end = i;
+        while (end < nwords && census_bit(lit, end)) {
+            end++;
+        }
+        uint64_t size = (uint64_t)(end - i) * 4;
+        literals->pools++;
+        literals->bytes += size;
+        if (size > literals->largest) {
+            literals->largest = size;
+        }
+        for (size_t g = i; g > 0 && i - (g - 1) <= LIT_GUARD_WORDS; g--) {
+            uint32_t w = census_word(inst, g - 1);
+            if ((w & 0xFC000000u) != 0x14000000u) {
+                continue;
+            }
+            int64_t off = (int64_t)(w & 0x03FFFFFFu);
+            if (off & 0x02000000) {
+                off -= 0x04000000;
+            }
+            int64_t t = (int64_t)(g - 1) + off;
+            if (t >= (int64_t)end && t <= (int64_t)end + LIT_GUARD_WORDS) {
+                literals->guarded++;
+                literals->entered += g > 1
+                    && !census_word_stops(census_word(inst, g - 2));
+                break;
+            }
+        }
+        i = end;
+    }
+    free(allow);
+    free(skip);
+    free(data);
+    free(lit);
+    if (!ok) {
+        return false;
+    }
+
+    lit_load *loads = literals->range_loads;
+    if (nloads > 1) {
+        qsort(loads, nloads, sizeof(*loads), lit_load_cmp);
+    }
+    size_t pool_end = 0;
+    size_t npool = 0;
+    for (size_t i = 0; i < nloads; ) {
+        unsigned nbytes = lit_form_bytes[loads[i].form];
+        size_t target = loads[i].target;
+        if (target > pool_end) {
+            lit_pool_close(literals, npool);
+            npool = 0;
+        }
+        if (target + nbytes > pool_end) {
+            pool_end = target + nbytes;
+        }
+        size_t j = i + 1;
+        while (j < nloads && loads[j].target == target
+               && lit_form_bytes[loads[j].form] == nbytes) {
+            j++;
+        }
+        size_t n = j - i;
+        literals->entries++;
+        literals->shared[n < 3 ? n - 1 : 2]++;
+        uint64_t addr = base_addr + target;
+        if (nbytes >= 8) {
+            literals->wide[nbytes == 16]++;
+            literals->misaligned[nbytes == 16] += addr % nbytes != 0;
+            literals->straddling += addr / 64 != (addr + nbytes - 1) / 64;
+        }
+        // An entry a relocation fills holds an address the file does
+        // not: its bytes are a placeholder, not a value.
+        if (lit_relocated(relocs, nrelocs, target, nbytes)) {
+            literals->relocated++;
+            i = j;
+            continue;
+        }
+
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        for (unsigned k = 0; k < nbytes && k < 8u; k++) {
+            lo |= (uint64_t)inst[target + k] << (8u * k);
+        }
+        for (unsigned k = 8; k < nbytes; k++) {
+            hi |= (uint64_t)inst[target + k] << (8u * (k - 8u));
+        }
+        if (npool == literals->pool_bits_cap) {
+            size_t cap = npool == 0 ? 64 : npool * 2;
+            lit_bits *grown = realloc(literals->pool_bits,
+                                      cap * sizeof(*grown));
+            if (grown == NULL) {
+                return false;
+            }
+            literals->pool_bits = grown;
+            literals->pool_bits_cap = cap;
+        }
+        literals->pool_bits[npool].lo = lo;
+        literals->pool_bits[npool].hi = hi;
+        literals->pool_bits[npool].nbytes = nbytes;
+        npool++;
+        if (literals->nvalues * 2 >= literals->values_cap
+                && !lit_values_grow(literals)) {
+            return false;
+        }
+        lit_value *e = lit_value_slot(literals->values,
+            literals->values_cap, nbytes, lo, hi);
+        if (e->nbytes == 0) {
+            e->nbytes = (uint8_t)nbytes;
+            e->lo = lo;
+            e->hi = hi;
+            e->form = loads[i].form;
+            literals->nvalues++;
+        } else {
+            literals->repeats++;
+            literals->repeat_bytes += nbytes;
+        }
+        if (e->entries < LIT_SAMPLES) {
+            e->sites[e->entries] = addr;
+        }
+        e->entries++;
+        e->loads += n;
+
+        size_t folded = 0;
+        for (size_t m = i; m < j; m++) {
+            unsigned chain;
+            unsigned how = lit_fold(&loads[m], lo, hi, features, &chain);
+            if (how != 0) {
+                literals->fold[how - 1]++;
+                folded++;
+            } else if (chain != 0) {
+                literals->chain[chain - 2]++;
+            }
+        }
+        if (folded == n) {
+            literals->freed++;
+            literals->freed_bytes += nbytes;
+        }
+        i = j;
+    }
+    lit_pool_close(literals, npool);
+    return true;
+}
+
+// Whether a ranks above b: by loads, then entries, then size and bits.
+static bool lit_ranks_above(const lit_value *a, const lit_value *b)
+{
+    if (a->loads != b->loads) {
+        return a->loads > b->loads;
+    }
+    if (a->entries != b->entries) {
+        return a->entries > b->entries;
+    }
+    if (a->nbytes != b->nbytes) {
+        return a->nbytes < b->nbytes;
+    }
+    if (a->hi != b->hi) {
+        return a->hi < b->hi;
+    }
+    return a->lo < b->lo;
+}
+
+// Print a value as its first load's register class names it; an S or D
+// value also as the number it encodes, when it is a normal one (a D
+// register loaded with integer lanes reads as a denormal).
+static void lit_print_value(const lit_value *e)
+{
+    static const char class[LIT_FORMS] = { 'w', 'x', 'w', 's', 'd', 'q' };
+    if (e->nbytes == 16) {
+        printf("q #0x%016" PRIx64 "%016" PRIx64, e->hi, e->lo);
+    } else {
+        printf("%c #0x%" PRIx64, class[e->form], e->lo);
+    }
+    if (e->form == LIT_S && ((e->lo >> 23) & 0xFFu) != 0
+            && ((e->lo >> 23) & 0xFFu) != 0xFFu) {
+        float f;
+        uint32_t b = (uint32_t)e->lo;
+        memcpy(&f, &b, sizeof(f));
+        printf(" (%g)", (double)f);
+    } else if (e->form == LIT_D && ((e->lo >> 52) & 0x7FFu) != 0
+               && ((e->lo >> 52) & 0x7FFu) != 0x7FFu) {
+        double d;
+        memcpy(&d, &e->lo, sizeof(d));
+        printf(" (%g)", d);
+    }
+}
+
+void armlint_literals_print(const armlint_literals *literals, bool verbose)
+{
+    if (literals == NULL) {
+        return;
+    }
+    const armlint_literals *l = literals;
+    printf("Literal pools (-l): %" PRIu64 " words, %" PRIu64
+        " literal loads (%.2f%%)\n", l->words, l->loads,
+        percent_of(l->loads, l->words));
+    if (l->loads == 0 && l->prefetches == 0) {
+        printf("\n");
+        return;
+    }
+    printf("  by form: ldr w %" PRIu64 ", ldr x %" PRIu64 ", ldrsw %" PRIu64
+        ", ldr s %" PRIu64 ", ldr d %" PRIu64 ", ldr q %" PRIu64
+        "; prfm %" PRIu64 "\n", l->forms[LIT_W], l->forms[LIT_X],
+        l->forms[LIT_SW], l->forms[LIT_S], l->forms[LIT_D],
+        l->forms[LIT_Q], l->prefetches);
+    if (l->outside != 0 || l->unresolved != 0) {
+        printf("  not followed: %" PRIu64 " read outside their section, %"
+            PRIu64 " await a relocation\n", l->outside, l->unresolved);
+    }
+    printf("  pool data: %zu entries in %zu pools, %" PRIu64 " bytes "
+        "(%.2f%% of the bytes scanned), the largest pool %" PRIu64
+        " bytes\n", l->entries, l->pools, l->bytes,
+        percent_of(l->bytes, l->words * 4), l->largest);
+    if (l->entries == 0) {
+        printf("\n");
+        return;
+    }
+    if (l->relocated != 0) {
+        printf("  %zu entr%s filled by a relocation: an address, left out "
+            "of the values below\n", l->relocated,
+            l->relocated == 1 ? "y is" : "ies are");
+    }
+    printf("  loads per entry: one %zu, two %zu, 3 or more %zu\n",
+        l->shared[0], l->shared[1], l->shared[2]);
+    printf("  placement: %" PRIu64 " loads read forward, %" PRIu64
+        " backward; within 256 bytes %" PRIu64 ", 4KB %" PRIu64
+        ", 64KB %" PRIu64 ", 1MB %" PRIu64 "\n", l->forward, l->backward,
+        l->reach[0], l->reach[1], l->reach[2], l->reach[3]);
+    printf("  in the code's path: %zu pools follow a branch over them, "
+        "and control falls into %zu of those branches\n", l->guarded,
+        l->entered);
+    printf("  alignment: %zu of %zu 8-byte and %zu of %zu 16-byte entries "
+        "not at a multiple of their size, %zu across a 64-byte line\n",
+        l->misaligned[0], l->wide[0], l->misaligned[1], l->wide[1],
+        l->straddling);
+    printf("  values: %zu distinct; %zu entries (%" PRIu64 " bytes) repeat "
+        "a value pooled elsewhere, %zu (%" PRIu64 " bytes) one in their "
+        "own pool\n", l->nvalues, l->repeats, l->repeat_bytes,
+        l->pool_repeats, l->pool_repeat_bytes);
+    printf("  one instruction would build the value of %" PRIu64 " loads "
+        "(mov %" PRIu64 ", fmov %" PRIu64 ", movi %" PRIu64 "), freeing "
+        "%zu entries (%" PRIu64 " bytes)\n",
+        l->fold[0] + l->fold[1] + l->fold[2], l->fold[0], l->fold[1],
+        l->fold[2], l->freed, l->freed_bytes);
+    printf("  a move-wide chain for the other w and x loads: 2 "
+        "instructions %" PRIu64 ", 3 instructions %" PRIu64 ", 4 "
+        "instructions %" PRIu64 "\n", l->chain[0], l->chain[1], l->chain[2]);
+
+    size_t top[LIT_TOP];
+    size_t ntop = 0;
+    for (size_t i = 0; i < l->values_cap; i++) {
+        const lit_value *e = &l->values[i];
+        if (e->nbytes == 0) {
+            continue;
+        }
+        size_t at = ntop;
+        while (at > 0 && lit_ranks_above(e, &l->values[top[at - 1]])) {
+            at--;
+        }
+        if (at == LIT_TOP) {
+            continue;
+        }
+        if (ntop < LIT_TOP) {
+            ntop++;
+        }
+        memmove(&top[at + 1], &top[at], (ntop - 1 - at) * sizeof(top[0]));
+        top[at] = i;
+    }
+    if (ntop > 0) {
+        printf("  most loaded values:\n");
+        printf("    %8s %8s  %s\n", "loads", "entries", "value");
+    }
+    for (size_t i = 0; i < ntop; i++) {
+        const lit_value *e = &l->values[top[i]];
+        printf("    %8" PRIu64 " %8zu  ", e->loads, e->entries);
+        lit_print_value(e);
+        if (verbose) {
+            // The samples: where to look in a disassembler.
+            size_t shown = e->entries < LIT_SAMPLES
+                ? e->entries : LIT_SAMPLES;
+            printf("  at");
+            for (size_t k = 0; k < shown; k++) {
+                printf("%s 0x%" PRIx64, k == 0 ? "" : ",", e->sites[k]);
+            }
+            if (e->entries > shown) {
+                printf(" (+%zu more)", e->entries - shown);
+            }
+        }
+        printf("\n");
+    }
+    if (l->nvalues > ntop) {
+        printf("    (%zu more distinct values)\n", l->nvalues - ntop);
+    }
+    printf("\n");
+}
