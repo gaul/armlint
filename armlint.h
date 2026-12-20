@@ -183,6 +183,19 @@ void armlint_state_reset(armlint_state *state);
 // MOVN materialises in one instruction. The CLI's -m spidermonkey sets
 // it.
 #define ARMLINT_FEATURE_SMPATCH (1u << 9)
+// SMJUMP is a knowledge bit about the same dumps: SpiderMonkey ends
+// each code object with its extended jump table, one entry for every
+// jump or call that leaves the object:
+//   ldr x16, <pc + 8> ; br x16 ; <the target, 8 bytes>
+// The entry is a veneer the linker aims a branch at when its target is
+// out of range, and its 8 bytes hold two BRK #0 words until then. Under
+// this bit the literal report takes an entry for what it is rather
+// than a load of a pooled constant. Unsound elsewhere, where the same
+// two instructions may open a real pool. The CLI's -m spidermonkey
+// sets it with SMPATCH.
+#define ARMLINT_FEATURE_SMJUMP (1u << 11)
+#define ARMLINT_FEATURE_SPIDERMONKEY \
+    (ARMLINT_FEATURE_SMPATCH | ARMLINT_FEATURE_SMJUMP)
 
 // Not an ISA extension either, but a fact about the scanned code: it
 // follows the AArch64 procedure call standard (AAPCS64) at every call
@@ -5042,6 +5055,10 @@ uint64_t armlint_literals_words(const armlint_literals *literals);
 uint64_t armlint_literals_loads(const armlint_literals *literals);
 uint64_t armlint_literals_unresolved(const armlint_literals *literals);
 uint64_t armlint_literals_outside(const armlint_literals *literals);
+
+// Under ARMLINT_FEATURE_SMJUMP, the entries of SpiderMonkey's extended
+// jump tables: 16 bytes each, and neither loads nor pool entries.
+uint64_t armlint_literals_jump_entries(const armlint_literals *literals);
 
 // The entries, those of them a relocation fills, the pools they form
 // and the bytes of those.

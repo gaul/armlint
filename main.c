@@ -5067,8 +5067,10 @@ int main(int argc, char **argv)
                 // Likewise an input: a SpiderMonkey JIT dump
                 // (smdump2elf output), taken before Ion patches its
                 // inline-cache pointers over the all-ones literals
-                // they are loaded from (see ARMLINT_FEATURE_SMPATCH).
-                g_features |= ARMLINT_FEATURE_SMPATCH;
+                // they are loaded from (see ARMLINT_FEATURE_SMPATCH),
+                // and with an extended jump table that -l leaves out
+                // of the loads (see ARMLINT_FEATURE_SMJUMP).
+                g_features |= ARMLINT_FEATURE_SPIDERMONKEY;
             } else if (strcmp(value, "aapcs64") == 0) {
                 // A fact about the code, like the two above: every
                 // call and return in it follows the procedure call
@@ -5165,7 +5167,7 @@ int main(int argc, char **argv)
     // A JIT dump's stubs and calls keep their engine's conventions.
     if ((g_features & ARMLINT_FEATURE_AAPCS64) != 0
             && (g_features & (ARMLINT_FEATURE_V8
-                              | ARMLINT_FEATURE_SMPATCH)) != 0) {
+                              | ARMLINT_FEATURE_SPIDERMONKEY)) != 0) {
         fprintf(stderr, "%s: -m aapcs64 cannot be combined with -m v8 or "
             "-m spidermonkey: JIT code does not follow the procedure "
             "call standard\n", argv[0]);

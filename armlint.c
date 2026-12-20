@@ -37186,6 +37186,7 @@ struct armlint_literals {
     uint64_t prefetches;
     uint64_t unresolved;        // loads a relocation has yet to aim
     uint64_t outside;           // loads reading past the range
+    uint64_t jump_entries;      // SpiderMonkey's extended jump table
     size_t entries;
     size_t relocated;           // entries a relocation fills
     size_t pools;
@@ -37256,6 +37257,11 @@ uint64_t armlint_literals_unresolved(const armlint_literals *literals)
 uint64_t armlint_literals_outside(const armlint_literals *literals)
 {
     return literals == NULL ? 0 : literals->outside;
+}
+
+uint64_t armlint_literals_jump_entries(const armlint_literals *literals)
+{
+    return literals == NULL ? 0 : literals->jump_entries;
 }
 
 size_t armlint_literals_entries(const armlint_literals *literals)
@@ -37567,6 +37573,14 @@ bool armlint_literals_scan(armlint_literals *literals,
             literals->prefetches += !simd;      // PRFM, or unallocated
             continue;
         }
+        // An entry of SpiderMonkey's extended jump table: ldr x16,
+        // <pc + 8> ; br x16 ; the target. A veneer, not a constant.
+        if ((features & ARMLINT_FEATURE_SMJUMP) != 0 && w == 0x58000050u
+                && i + 4 <= nwords
+                && census_word(inst, i + 1) == 0xD61F0200u) {
+            literals->jump_entries++;
+            continue;
+        }
         unsigned form = simd ? LIT_S + opc
             : opc == 0u ? LIT_W : opc == 1u ? LIT_X : LIT_SW;
         unsigned nbytes = lit_form_bytes[form];
@@ -37815,6 +37829,11 @@ void armlint_literals_print(const armlint_literals *literals, bool verbose)
     printf("Literal pools (-l): %" PRIu64 " words, %" PRIu64
         " literal loads (%.2f%%)\n", l->words, l->loads,
         percent_of(l->loads, l->words));
+    if (l->jump_entries != 0) {
+        printf("  left out: %" PRIu64 " extended jump table entries, %" PRIu64
+            " bytes (ldr x16 + br x16 + the target)\n", l->jump_entries,
+            l->jump_entries * 16);
+    }
     if (l->loads == 0 && l->prefetches == 0) {
         printf("\n");
         return;

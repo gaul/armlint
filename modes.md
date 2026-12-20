@@ -933,6 +933,18 @@ data and is never a load itself, and under `-m v8` a constant pool's
 marker and words are not loads. `-f` believes the loads of that
 function alone. Code with no literal load gets the first line only.
 
+Under `-m spidermonkey` the entries of the extended jump table that
+ends each code object are not loads either. An entry is a veneer for a
+jump or call that leaves the object, `ldr x16` of the next 8 bytes and
+`br x16`, and those bytes are two `brk #0` words until the linker needs
+the entry. Counted as loads they are a tenth of a dump's, each with an
+entry of its own, and `x #0xd4200000d4200000` heads the values. The
+report gives them a line instead:
+
+```
+  left out: 25217 extended jump table entries, 403472 bytes (ldr x16 + br x16 + the target)
+```
+
 Compiled code on Linux has no literal pools. GCC and clang put their
 constants in `.rodata` and address them with `adrp`, so every load
 below comes from hand-written assembly, a Go assembler, or a JIT.

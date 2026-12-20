@@ -27304,9 +27304,53 @@ static void test_literals(void)
     assert(t.entries == 1 && t.loads == 1);
     armlint_literals_destroy(l);
 
+    // SpiderMonkey's extended jump table: an entry is a veneer, not a
+    // load, and only a SpiderMonkey dump is known to hold one.
+    static const uint32_t jump_table[] = {
+        0x58000080u,    // 0x00 ldr x0, 0x10
+        0xD65F03C0u,    // 0x04 ret
+        0xD503201Fu,    // 0x08 nop
+        0xD503201Fu,    // 0x0c nop
+        0x12345678u,    // 0x10 the pooled value
+        0x00000001u,
+        0x58000050u,    // 0x18 ldr x16, 0x20
+        0xD61F0200u,    // 0x1c br x16
+        0xD4200000u,    // 0x20 brk #0: the unpatched target
+        0xD4200000u,
+        0x58000050u,    // 0x28 ldr x16, 0x30
+        0xD61F0200u,    // 0x2c br x16
+        0x9ABCDEF0u,    // 0x30 a patched target
+        0x00001234u,
+    };
+    memset(code, 0, sizeof(code));
+    write_words(code, jump_table, 14);
+    l = literals_of(code, 0x38, 0x1000, 0);
+    assert(armlint_literals_loads(l) == 3);
+    assert(armlint_literals_entries(l) == 3);
+    assert(armlint_literals_jump_entries(l) == 0);
+    assert(armlint_literals_lookup(l, 8, 0xD4200000D4200000u, 0, &t));
+    armlint_literals_destroy(l);
+    l = literals_of(code, 0x38, 0x1000, ARMLINT_FEATURE_SPIDERMONKEY);
+    assert(armlint_literals_loads(l) == 1);
+    assert(armlint_literals_entries(l) == 1);
+    assert(armlint_literals_pools(l) == 1);
+    assert(armlint_literals_bytes(l) == 8);
+    assert(armlint_literals_jump_entries(l) == 2);
+    assert(!armlint_literals_lookup(l, 8, 0xD4200000D4200000u, 0, &t));
+    assert(armlint_literals_lookup(l, 8, 0x0000000112345678u, 0, &t));
+    armlint_literals_print(l, false);
+    armlint_literals_destroy(l);
+    // A load of x16 that no br x16 follows is a load.
+    code[0x1c] = 0x1f; code[0x1d] = 0x20; code[0x1e] = 0x03; code[0x1f] = 0xd5;
+    l = literals_of(code, 0x38, 0x1000, ARMLINT_FEATURE_SPIDERMONKEY);
+    assert(armlint_literals_loads(l) == 2);
+    assert(armlint_literals_jump_entries(l) == 1);
+    armlint_literals_destroy(l);
+
     // NULL is accepted everywhere.
     assert(armlint_literals_scan(NULL, code, 4, 0, 0, NULL, 0, false, NULL,
                                  0));
+    assert(armlint_literals_jump_entries(NULL) == 0);
     assert(armlint_literals_words(NULL) == 0);
     assert(armlint_literals_loads(NULL) == 0);
     assert(armlint_literals_unresolved(NULL) == 0);
