@@ -5376,6 +5376,62 @@ audit)", only under `-a fusion`.
 * Left out: the other fusion pairs, `aese` + `aesmc` and `adrp` +
   `add`.
 
+## callee-saved registers saved on a path that uses none (`-a shrinkwrap`)
+
+```
+stp   x29, x30, [sp, #-32]!
+stp   x19, x20, [sp, #16]       ; saved here
+cbz   x0, 1f                    ; and this path uses neither
+mov   x19, x0
+...
+1:
+ldp   x19, x20, [sp, #16]
+ldp   x29, x30, [sp], #32
+ret                             ; reported
+```
+
+Reported as "callee-saved registers saved on a path that uses none
+(shrink-wrap audit)", only under `-a shrinkwrap`.
+
+* A function that writes x19-x28 must save them first and restore
+  them before it returns. A compiler that shrink-wraps places the
+  saves after the branches that leave without needing them. Where it
+  does not, the early path runs a store and a load for each register,
+  or each pair, and they do nothing.
+* The finding is a return that some path from the function's entry
+  reaches having stored at least one of x19-x28 through sp or x29 and
+  named none of x19-x28 otherwise. A read counts as a use as much as a
+  write; the stores that save and the loads through sp or x29 that
+  restore do not.
+* It comes from the frame model behind the correctness audit's [frame
+  check](#frame-not-as-the-caller-left-it--a-correctness): the same
+  walk from each entry along every direct branch, with one more fact
+  met where paths join. The registers named in the finding are those
+  every path to the return has saved, so a function already
+  shrink-wrapped, whose early path saves nothing, is not reported.
+* An unused register that shares its `stp` with one every path uses
+  is not reported: the store is needed anyway and the partner rides
+  free. That is most unused saves in practice. A function that saves
+  registers and uses them on no path at all is reported, at each
+  return.
+* The same functions are left out as for the frame check: one a
+  branch from another function enters past its start, one with no
+  branch and at most 64 instructions, which may be an outlined
+  fragment, and a return reached after a call with no part of an
+  epilogue since. A call to an outlined fragment that touches a
+  callee-saved register counts as a use.
+* The early path may still need the frame: when it makes a call it
+  must save x30, and only the callee-saved stores are wasted. The
+  finding does not say which.
+* This is a review item and has no rewrite. Whether moving the saves
+  pays depends on how often the early path runs, which a profile
+  answers and the code does not; many of these paths are error exits.
+  x29, d8-d15 and exits by tail call are not judged.
+* Counts, 2026-12-21, Raspberry Pi OS (Debian 13): libxul.so 18,095
+  in 29.2M instructions, libLLVM.so.19.1 8,251 in 13.7M, python3.13 75
+  in 806K, libc.so.6 6 in 301K, libcrypto.so.3 4 in 714K. The first
+  two are far ahead of the rest for their size.
+
 ## UNPREDICTABLE register overlap (`-a correctness`)
 
 *Correctness audit: reported only under `-a correctness`.*

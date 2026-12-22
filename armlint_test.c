@@ -23731,6 +23731,9 @@ static const char *const kFrmPacSp =
     "signed at";
 static const char *const kFrmAlign =
     "stack pointer moved off 16-byte alignment";
+static const char *const kFrmEarly =
+    "callee-saved registers saved on a path that uses none "
+    "(shrink-wrap audit)";
 
 static void frm_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
                    const uint8_t *bytes)
@@ -23742,7 +23745,8 @@ static void frm_cb(void *ctx, const armlint_finding *f, uint64_t vaddr,
     if (strcmp(f->name, kFrmSp) == 0 || strcmp(f->name, kFrmReg) == 0
             || strcmp(f->name, kFrmPac) == 0
             || strcmp(f->name, kFrmPacSp) == 0
-            || strcmp(f->name, kFrmAlign) == 0) {
+            || strcmp(f->name, kFrmAlign) == 0
+            || strcmp(f->name, kFrmEarly) == 0) {
         seen->count++;
         seen->last = *f;
     }
@@ -23769,6 +23773,61 @@ static unsigned frm_scan(const uint32_t *words, size_t n, unsigned features,
     frm_scan((const uint32_t[]){ __VA_ARGS__ }, \
         sizeof((const uint32_t[]){ __VA_ARGS__ }) / sizeof(uint32_t), \
         features, second, &seen)
+
+static void test_shrink_wrap(void)
+{
+    enum {
+        PUSH32 = 0xa9be7bfd,        // stp x29, x30, [sp, #-32]!
+        POP32 = 0xa8c27bfd,         // ldp x29, x30, [sp], #32
+        SAVE19 = 0xf9000bf3,        // str x19, [sp, #16]
+        LOAD19 = 0xf9400bf3,        // ldr x19, [sp, #16]
+        SAVE1920 = 0xa90153f3,      // stp x19, x20, [sp, #16]
+        LOAD1920 = 0xa94153f3,      // ldp x19, x20, [sp, #16]
+        SET19 = 0xaa0003f3,         // mov x19, x0
+        GET19 = 0xaa1303e0,         // mov x0, x19
+        CBZ2 = 0xb4000040,          // cbz x0, +8
+        CBZ3 = 0xb4000060,          // cbz x0, +12
+        CBZ4 = 0xb4000080,          // cbz x0, +16
+        RET = 0xd65f03c0, NOP = 0xd503201f,
+    };
+    const unsigned S = ARMLINT_AUDIT_SHRINKWRAP;
+    unp_seen seen;
+
+    // The branch leaves before x19 is used: push ; save ; cbz +12 ;
+    // mov x19, x0 ; nop ; load ; pop ; ret.
+    assert(FRM(S, 0, PUSH32, SAVE19, CBZ3, SET19, NOP, LOAD19, POP32,
+               RET) == 1);
+    assert(strcmp(seen.last.name, kFrmEarly) == 0);
+    assert(seen.last.start_offset == 28 && seen.last.insn_count == 1);
+    assert(strcmp(seen.last.detail,
+        "a path here from the entry at 0x0 saves x19 and uses it "
+        "nowhere") == 0);
+    // Under the audit only.
+    assert(FRM(ARMLINT_AUDIT_CORRECTNESS, 0, PUSH32, SAVE19, CBZ3, SET19,
+               NOP, LOAD19, POP32, RET) == 0);
+    assert(FRM(0, 0, PUSH32, SAVE19, CBZ3, SET19, NOP, LOAD19, POP32,
+               RET) == 0);
+    // A pair is named in full.
+    assert(FRM(S, 0, PUSH32, SAVE1920, CBZ3, SET19, NOP, LOAD1920, POP32,
+               RET) == 1);
+    assert(strcmp(seen.last.detail,
+        "a path here from the entry at 0x0 saves x19, x20 and uses none "
+        "of them") == 0);
+    // Written on every path.
+    assert(FRM(S, 0, PUSH32, SAVE19, SET19, CBZ2, NOP, LOAD19, POP32,
+               RET) == 0);
+    // Read on the early path: a use.
+    assert(FRM(S, 0, PUSH32, SAVE19, CBZ3, SET19, NOP, GET19, LOAD19,
+               POP32, RET) == 0);
+    // Shrink-wrapped already: the early path saves nothing.
+    assert(FRM(S, 0, PUSH32, CBZ4, SAVE19, SET19, LOAD19, POP32, RET) == 0);
+    // No branch in it: it may be a fragment the outliner made.
+    assert(FRM(S, 0, PUSH32, SAVE19, LOAD19, POP32, RET) == 0);
+    // An unused partner in a pair whose other half every path uses is
+    // not reported: the store is needed anyway.
+    assert(FRM(S, 0, PUSH32, SAVE1920, SET19, CBZ2, NOP, LOAD1920, POP32,
+               RET) == 0);
+}
 
 static void test_frame_consistency(void)
 {
@@ -27674,6 +27733,9 @@ static const char *const kNoRewrite[] = {
     // instruction of armlint's writing to put in any slot.
     "compare split from its conditional branch (fusion audit)",
     "compare split from its conditional select (fusion audit)",
+    // The saves belong after a branch; where is the compiler's choice.
+    "callee-saved registers saved on a path that uses none "
+    "(shrink-wrap audit)",
     NULL,
 };
 
@@ -27885,6 +27947,7 @@ int main(void)
     test_exclusive_pair();
     test_movprfx_pair();
     test_frame_consistency();
+    test_shrink_wrap();
     test_unwind_rows();
     test_br_x30();
     test_branch_to_next();

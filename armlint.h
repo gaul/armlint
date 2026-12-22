@@ -265,6 +265,14 @@ void armlint_state_reset(armlint_state *state);
 // depends on the core. See check_split_fusion_pair.
 #define ARMLINT_AUDIT_FUSION (1u << 20)
 
+// Shrink-wrap audit (-a shrinkwrap): a return that some path reaches
+// having saved callee-saved registers and used none of them. The saves
+// and restores on that path do nothing, and a compiler that
+// shrink-wraps would have placed them after the branch that takes it.
+// A review item: what it costs depends on how often the path runs. See
+// check_frame_consistency.
+#define ARMLINT_AUDIT_SHRINKWRAP (1u << 21)
+
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
 void armlint_state_set_features(armlint_state *state, unsigned features);
 

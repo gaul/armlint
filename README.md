@@ -131,6 +131,7 @@ not yet implemented live in [TODO.md](TODO.md).
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value misses](analyses.md#immediate-misfit-audit--a-imm) | audit-only review items, tallied by value, the constants within one step of an immediate first (`-a imm`) |
 | [`mov` chain + `cmp`/`tst`/`ccmp`/`ldr` whose immediate form the value fits, the register not proven dead](analyses.md#constant-audit--a-const) | audit-only review items, every site tallied by value (`-a const`) |
 | [`cmp`/`cmn`/`tst` kept from its `b.cond`, or `cmp` from its `csel`/`cset`, by instructions that depend on neither: `cmp x0, x1 ; mov x9, x3 ; b.lt`](analyses.md#compare-split-from-its-conditional-branch-or-select--a-fusion) | audit-only review items: the pair fuses only when adjacent (`-a fusion`) |
+| [callee-saved registers saved, then a branch to a return that uses none of them: `stp x19, x20, [sp, #16] ; cbz x0, exit`](analyses.md#callee-saved-registers-saved-on-a-path-that-uses-none--a-shrinkwrap) | audit-only review items: shrink-wrapping would move the saves past the branch (`-a shrinkwrap`) |
 | [a load, store or store-exclusive whose register fields overlap: `ldr x0, [x0], #8`, `ldp x1, x1, [sp]`, `stxr w0, x0, [x1]`](analyses.md#unpredictable-register-overlap--a-correctness) | audit-only review items: the encoding is UNPREDICTABLE, and cores differ on it (`-a correctness`) |
 | [`movprfx` + an instruction it cannot prefix: another destination, the destination as a source too, another predicate or element size](analyses.md#movprfx-before-an-instruction-it-cannot-prefix--a-correctness) | audit-only review items: the pair is UNPREDICTABLE (`-a correctness`) |
 | [a call, then a read of what it does not preserve: the flags (`bl f ; b.eq`), or after `blr` a scratch register or the upper half of `v8`-`v15`](analyses.md#read-of-what-a-call-left-undefined--a-correctness) | audit-only review items: the value read is whatever the callee left (`-a correctness`; the registers also need `-m aapcs64`) |
@@ -204,6 +205,7 @@ described in [modes.md](modes.md):
 | [`-a const`](modes.md#constant-audit--a-const---enable-const) | materialized constants their consumer could have taken as an immediate, by value |
 | [`-a correctness`](modes.md#audits--a---enable) | code suspected wrong: memory accesses that are UNPREDICTABLE because two register fields name one register, SVE `movprfx` before an instruction it cannot prefix, reads of flags or registers a call left undefined, load-exclusive/store-exclusive pairs that break the pairing rules, returns that leave the stack pointer, a callee-saved register or a signed return address wrong, and unwind tables that disagree with the code |
 | [`-a fusion`](modes.md#audits--a---enable) | a compare and its conditional branch or select kept apart by instructions that could stand before the compare; cores that fuse the pair need them adjacent |
+| [`-a shrinkwrap`](modes.md#audits--a---enable) | returns reached on a path that saved callee-saved registers and used none: the saves a shrink-wrapping compiler would have moved |
 | [`-d`, `--duplicates`](modes.md#duplicate-code--d---duplicates) | functions that copy one another, exactly and up to constants |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | the constants `MOVZ`/`MOVK` chains build, and what they cost |
 | [`-l`, `--literals`](modes.md#literal-pools--l---literals) | the literal pools: their loads, entries, placement and alignment, the values pooled more than once, and the loads an immediate would replace |
@@ -321,7 +323,7 @@ read wherever they stand among the files.
 | `-l`, `--literals` | also report the literal pools and their loads |
 | `--json` | the findings as a JSON document on stdout |
 | `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump; `aapcs64` says calls and returns follow the standard |
-| `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm`, `const`, `correctness` or `fusion` audit |
+| `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm`, `const`, `correctness`, `fusion` or `shrinkwrap` audit |
 | `-s SLICE`, `--slice SLICE` | the slice of a universal binary: `all`, INDEX or NAME |
 | `-L DIR`, `--library-path DIR` | with `-b`, find the libraries it loads in DIR (repeatable) and report their BTI and GCS markers |
 | `-h`, `--help` | print this table |
@@ -346,8 +348,8 @@ call and return, which lets a temporary's death be proved there.
 [Target and input assertions](design.md#target-and-input-assertions--m)
 describes each.
 
-Pass `-a pac`, `-a imm`, `-a const`, `-a correctness` or `-a fusion`
-(`--enable`) for the audits, whose findings are review items rather
+Pass `-a pac`, `-a imm`, `-a const`, `-a correctness`, `-a fusion` or
+`-a shrinkwrap` (`--enable`) for the audits, whose findings are review items rather
 than missed folds; they are among the modes in the table under
 [Implemented analyses](#implemented-analyses).
 

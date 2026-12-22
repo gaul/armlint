@@ -521,6 +521,12 @@ the compare reads. Cores that fuse the pair into one operation need
 the two adjacent, so the advice is a reordering and its worth depends
 on the core; see [compare split from its conditional branch or
 select](analyses.md#compare-split-from-its-conditional-branch-or-select--a-fusion).
+`shrinkwrap` reports a return that some path reaches having saved
+callee-saved registers and used none of them: the saves belong after
+the branch that takes that path. It reuses the frame model of the
+correctness audit and, like `fusion`, says nothing about how often
+the path runs; see [callee-saved registers saved on a path that uses
+none](analyses.md#callee-saved-registers-saved-on-a-path-that-uses-none--a-shrinkwrap).
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 

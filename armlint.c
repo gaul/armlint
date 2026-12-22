@@ -33240,7 +33240,7 @@ enum { FRM_PAC_NONE, FRM_PAC_SIGNED, FRM_PAC_UNK };
 enum {
     FRM_HIT_PAC = 1, FRM_HIT_PAC_SP, FRM_HIT_SP, FRM_HIT_REG,
     FRM_HIT_CFA, FRM_HIT_RA, FRM_HIT_RA_STATE, FRM_HIT_REG_SLOT,
-    FRM_HIT_VREG,
+    FRM_HIT_VREG, FRM_HIT_EARLY,
 };
 
 // sp and fp are the stack pointer and x29 less the stack pointer's
@@ -33251,7 +33251,9 @@ enum {
 // pac_sp what sp was when it was. pushed is set when every path here
 // has had sp below its value at entry. raw is set when on some path a
 // call has returned and nothing since has moved sp, reloaded x29 or
-// x30, or authenticated: no part of an epilogue has run.
+// x30, or authenticated: no part of an epilogue has run. clean is set
+// when some path here has named none of x19..x28 but to store it
+// through sp or x29 or to load it back from there.
 typedef struct {
     int32_t sp, fp, pac_sp;
     // Where x30 was last stored, as an offset from sp at entry;
@@ -33271,6 +33273,7 @@ typedef struct {
     uint8_t pac;
     uint8_t pushed;
     uint8_t raw;
+    uint8_t clean;
     uint8_t seen;
 } frm_fact;
 
@@ -33621,6 +33624,28 @@ static void frm_step(const cs_insn *insn, uint32_t op, frm_fact *f)
     // dirties. FCMP and FCCMP keep flag bits in that field.
     uint32_t vregs;
     bool vload;
+    // The shrink-wrap audit's fact. A save or a restore names the
+    // register without using it; anything else that reads or writes
+    // one of x19..x28 does. Asked only while the path is still clean,
+    // which in most functions is a few instructions.
+    if (f->clean) {
+        uint32_t named = insn_gpr_touch_mask(insn) & 0x1FF80000u;
+        bool x_pair = (op & 0xFE000000u) == 0xA8000000u;
+        bool x_single = (op & 0xFF000000u) == 0xF9000000u
+            || ((op & 0xFF200000u) == 0xF8000000u
+                && ((op >> 10) & 3u) != 2u);
+        if ((x_pair || (x_single && ((op >> 23) & 1u) == 0))
+                && (rn == 31u || rn == 29u)) {
+            named &= ~(1u << rd);
+            if (x_pair) {
+                named &= ~(1u << ((op >> 10) & 0x1Fu));
+            }
+        }
+        if (named != 0) {
+            f->clean = 0;
+        }
+    }
+
     if (frm_vreg_access(op, &vregs, &vload)) {
         uint8_t m = (uint8_t)((vregs >> 8) & 0xFFu);
         if (vload) {
@@ -33675,6 +33700,7 @@ static bool frm_meet(frm_fact *held, const frm_fact *in)
     held->vsaved &= in->vsaved;
     held->pushed &= in->pushed;
     held->raw |= in->raw;
+    held->clean |= in->clean;
     if (held->pac != in->pac) {
         held->pac = FRM_PAC_UNK;
     } else if (held->pac_sp != in->pac_sp) {
@@ -33869,6 +33895,9 @@ static void frm_call(const armlint_state *state, size_t callee, frm_fact *f)
         }
     }
     uint16_t mask = (uint16_t)((touched >> 19) & 0x7FFu);
+    if ((mask & 0x3FFu) != 0) {
+        f->clean = 0;
+    }
     f->dirty &= (uint16_t)~mask;
     f->saved &= (uint16_t)~mask;
     if ((touched >> 29) & 1u) {
@@ -34132,6 +34161,7 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
     at_entry.fp = FRM_UNK;
     at_entry.pac_sp = FRM_UNK;
     at_entry.lr = FRM_NONE;
+    at_entry.clean = 1;
     for (unsigned k = 0; k < 11; k++) {
         at_entry.slot[k] = FRM_NONE;
         at_entry.slot2[k] = FRM_NONE;
@@ -34186,7 +34216,11 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
         }
     }
 
-    frm_unwind(state, facts, first, n, base_addr, rows, nrows, cap);
+    bool correctness = (state->features & ARMLINT_AUDIT_CORRECTNESS) != 0;
+    bool shrink = (state->features & ARMLINT_AUDIT_SHRINKWRAP) != 0;
+    if (correctness) {
+        frm_unwind(state, facts, first, n, base_addr, rows, nrows, cap);
+    }
 
     // A function with no branch in it and at most 64 instructions may
     // itself be such a fragment, and is not judged.
@@ -34218,6 +34252,16 @@ static bool frm_function(armlint_state *state, csh handle, cs_insn *insn,
         bool auth = frm_authenticates(op, &with_sp);
         bool ret = op == 0xD65F03C0u;
         bool reta = op == 0xD65F0BFFu || op == 0xD65F0FFFu;
+        // A return some path reaches having saved callee-saved
+        // registers on the way and named none of them since.
+        if (shrink && (ret || reta) && f->clean
+                && (f->saved & 0x3FFu) != 0) {
+            frm_add_hit(state, cap, first + i, first, FRM_HIT_EARLY, 0,
+                f->saved & 0x3FF, 0);
+        }
+        if (!correctness) {
+            continue;
+        }
         if (auth && with_sp && f->pac == FRM_PAC_SIGNED
                 && f->pac_sp != FRM_UNK && f->sp != FRM_UNK
                 && f->pac_sp != f->sp) {
@@ -34373,7 +34417,9 @@ static void frm_analyze(armlint_state *state, csh handle, uint64_t base_addr,
 bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
 {
-    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_CORRECTNESS)) {
+    if (insn->size != 4
+            || !(state->features & (ARMLINT_AUDIT_CORRECTNESS
+                                    | ARMLINT_AUDIT_SHRINKWRAP))) {
         return false;
     }
     uint32_t op = insn_word(insn);
@@ -34468,6 +34514,25 @@ bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                 hit->a < 0 ? -hit->a : hit->a,
                 hit->a < 0 ? "below" : "above", entry);
             break;
+        case FRM_HIT_EARLY: {
+            name = "callee-saved registers saved on a path that uses none "
+                "(shrink-wrap audit)";
+            char regs[64];
+            size_t used = 0;
+            unsigned count = 0;
+            regs[0] = '\0';
+            for (unsigned r = 19; r <= 28; r++) {
+                if (((hit->a >> (r - 19)) & 1) != 0) {
+                    used += (size_t)snprintf(regs + used, sizeof(regs) - used,
+                        "%sx%u", count != 0 ? ", " : "", r);
+                    count++;
+                }
+            }
+            snprintf(detail, sizeof(detail),
+                "a path here from the entry at 0x%zx saves %s and uses "
+                "%s", entry, regs, count == 1 ? "it nowhere" : "none of them");
+            break;
+        }
         case FRM_HIT_VREG:
             name = "callee-saved register not restored before return "
                 "(-m aapcs64)";
@@ -34484,7 +34549,8 @@ bool check_frame_consistency(armlint_state *state, const cs_insn *insn,
                 "none reloads it", entry, hit->reg);
             break;
         }
-    } else if (frm_sp_step(op, &step) && (step & 15) != 0
+    } else if ((state->features & ARMLINT_AUDIT_CORRECTNESS) != 0
+            && frm_sp_step(op, &step) && (step & 15) != 0
             && (state->unp_reach == NULL
                 || und_bit(state->unp_reach, state->unp_reach_slots,
                     offset))) {
@@ -34547,7 +34613,8 @@ int check_instructions(csh handle, const uint8_t *inst, size_t len,
     const uint8_t *code = inst;
     size_t size = len;
     uint64_t address = base_addr;
-    bool correctness = (features & ARMLINT_AUDIT_CORRECTNESS) != 0;
+    bool correctness = (features & (ARMLINT_AUDIT_CORRECTNESS
+                                    | ARMLINT_AUDIT_SHRINKWRAP)) != 0;
     if (correctness) {
         unp_walk(state, base_addr, symbols, nsymbols);
         frm_analyze(state, handle, base_addr,
