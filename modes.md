@@ -174,6 +174,106 @@ collection lives in the driver, and `scripts/driver_test.sh` checks
 every evidence class and verdict against shared objects it writes
 itself.
 
+## Linkage census (`-k`, `--linkage`)
+
+`armlint -k` adds a count of what the link left indirect in an ELF
+executable or shared library: the calls that reach their function
+through a PLT entry, and the loads that fetch an address from the GOT
+before using it. Each is split by whether the symbol behind it is one
+the binary defines itself.
+
+```
+$ armlint -k /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+...
+linkage: 58423 direct calls, 48640 of them through the PLT (83.3%)
+  PLT entries                                       3375
+    for a function defined here                     3186
+  calls and tail calls through the PLT             51364
+    to a function defined here                     47640
+    to a function defined elsewhere                 3724
+  loads from the GOT                                4833
+    of a symbol defined elsewhere                   3397
+      of them the stack guard                       3382
+    of a symbol defined here                         481
+    of an address no symbol names                    955
+    of a thread-local offset or descriptor             0
+  defined here and called through the PLT:
+        5705  ERR_new
+        5061  ERR_set_debug
+        4889  ERR_set_error
+        1731  CRYPTO_free
+         752  OPENSSL_sk_num
+    ... and 3181 more (-v lists 20)
+```
+
+What each line means for the build:
+
+* A call through the PLT **to a function defined here** is the price
+  of leaving the function preemptible: the caller and callee are in
+  one library, and the call still runs an `adrp`, a load and an
+  indirect branch so that another library could replace the callee.
+  `-Wl,-Bsymbolic` or `-Bsymbolic-functions`, `-fno-semantic-interposition`
+  with protected or hidden visibility, or a hidden alias for internal
+  callers binds them directly.
+* A GOT load **of a symbol defined here** is the same for data, and
+  for a function whose address is taken.
+* A GOT load **of an address no symbol names** fills its slot with a
+  local address (a RELATIVE relocation, or none): the `adrp` and `ldr`
+  could have been an `adrp` and `add`. The linker makes that
+  relaxation when both instructions carry the GOT relocations and
+  the target is in reach; objects from an older assembler, or a pair
+  the compiler split, keep the load.
+* Calls and loads **defined elsewhere** are what dynamic linking
+  costs and nothing in this binary changes them. The stack guard is
+  counted apart because it is most of them wherever the stack
+  protector is on: one load at the entry of each protected function
+  and one at each exit.
+* The thread-local line counts loads of a TLS offset (initial-exec)
+  or descriptor (the model a library loaded late needs).
+
+`-v` lengthens the two lists to 20 and adds the symbols defined
+elsewhere. The census is informational and does not change the exit
+status.
+
+Site counts on Raspberry Pi OS (Debian 13), 2026-12-21:
+
+| Binary | `bl` | through the PLT | to a function defined here | GOT loads | stack guard | defined here | no symbol |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| libxul.so | 1,920,112 | 528,227 (27.5%) | 0 | 266,849 | 196,381 | 0 | 2,751 |
+| libLLVM.so.19.1 | 844,031 | 198,187 (23.5%) | 0 | 138,992 | 91,315 | 26,407 | 14,578 |
+| libcrypto.so.3 | 58,423 | 48,640 (83.3%) | 47,640 | 4,833 | 3,382 | 481 | 955 |
+| python3.13 | 53,739 | 3,692 (6.9%) | 0 | 3 | 0 | 0 | 0 |
+| libc.so.6 | 13,966 | 1,675 (12.0%) | 1,694 | 3,860 | 1,866 | 203 | 70 |
+
+The to-a-function-defined-here column includes tail calls, which the
+`bl` columns do not.
+
+* libcrypto is the outlier: five calls in six go through the PLT to
+  a function libcrypto defines. Upstream OpenSSL links its shared
+  libraries with `-Wl,-Bsymbolic` (`Configurations/shared-info.pl`),
+  which binds them. Debian removed the flag with a patch,
+  `no-symbolic.patch`, dated 2017 and still in the 3.5 package of
+  Debian 13; the packaging for unstable dropped the patch in
+  September 2025, so later packages link as upstream does.
+* libc's are `malloc`, `free`, `realloc` and `calloc`, the functions
+  a program may replace.
+* libLLVM's GOT loads of its own symbols are mostly vtables and the
+  analysis keys, which default visibility leaves preemptible.
+
+Limits:
+
+* The counts are of sites. Nothing here says how often a site runs.
+* A GOT load is found where the scan can follow an `adrp`, or an
+  `adrp` and an `add` of an immediate, to a 64-bit `ldr` through the
+  same register in straight-line code. A load whose page address
+  crosses a branch target or sits in a register over a call that
+  does not preserve it is not counted.
+* "Defined here" is the dynamic symbol table's answer, so it covers
+  exported symbols. A hidden function never has a PLT entry.
+* The PLT is recognized by its entries' `adrp x16` and `ldr x17`, the
+  form GNU ld and lld write. A relocatable object has no linkage yet,
+  and Mach-O is not read.
+
 ## ISA census (`-i`, `--isa`)
 
 `armlint -i` replaces the lint scan with a census: every instruction in

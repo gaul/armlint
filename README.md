@@ -198,6 +198,7 @@ described in [modes.md](modes.md):
 | Mode | Reports |
 | --- | --- |
 | [`-b`, `--bti`](modes.md#bti-landing-pad-verification--b---bti) | whether every indirect-branch target the binary evidences has the `bti` landing pad its BTI note promises |
+| [`-k`, `--linkage`](modes.md#linkage-census--k---linkage) | what the link left indirect: calls through the PLT and loads from the GOT, split by whether the binary defines the symbol itself |
 | [`-i`, `--isa`](modes.md#isa-census--i---isa) | every instruction by the extension it requires and the architecture version that mandates it: what the binary was compiled for |
 | [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, by role, width and class in the procedure call standard, and the callee-saved registers it stores and reloads |
 | [`-a pac`](modes.md#audits--a---enable) | return addresses spilled unsigned and unauthenticated or zero-discriminator indirect branches |
@@ -316,6 +317,7 @@ read wherever they stand among the files.
 | `-A`, `--all-bytes` | scan every byte, not only the sized functions |
 | `-f FUNC`, `--function FUNC` | scan only the function named FUNC |
 | `-b`, `--bti` | also verify the BTI landing pads (ELF) |
+| `-k`, `--linkage` | also count the calls through the PLT and the loads from the GOT (ELF) |
 | `-i`, `--isa` | an ISA census in place of the lint scan |
 | `-r`, `--registers` | a register census in place of the lint scan |
 | `-d`, `--duplicates` | also report the functions that copy one another |

@@ -197,7 +197,7 @@ expect_err 'mutually exclusive'
 # letter, with the value as the next argument or joined by '='.
 for pair in -v:--verbose -A:--all-bytes -i:--isa -r:--registers \
         -d:--duplicates \
-        -c:--constants -l:--literals -b:--bti '-f g:--function g' '-f g:--function=g' \
+        -c:--constants -l:--literals -b:--bti -k:--linkage '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
         '-s all:--slice all' '-s all:--slice=all'; do
@@ -450,6 +450,8 @@ for o in obj_bti obj_miss obj_nonote obj_empty; do
 done
 
 echo "-b on relocatable objects:"
+run 0 -k obj_bti.o
+expect '^linkage: a relocatable object is not linked; nothing to count$'
 run 0 -b obj_bti.o
 expect '^BTI: relocatable object; BTI property note present; all 2 functions an indirect branch may reach begin with a BTI c$'
 expect '^Link: the property note declares BTI, PAC and GCS; linking this object clears none of them$'
@@ -703,6 +705,22 @@ if command -v python3 >/dev/null 2>&1; then
     expect '^BTI: BTI property note present; all 8 indirect branch targets land on a BTI c$'
     expect '^PAC: pac-ret declared alongside BTI$'
     reject 'f_label'
+    # -k on the same: no call or GOT load in its code, and with ssp the
+    # one call, through the PLT to a function another library defines.
+    run 0 -k good.so
+    expect '^linkage: 0 direct calls, 0 of them through the PLT$'
+    expect '^  loads from the GOT  *0$'
+    mkelf link.so 0x3 c,c,p,jc,c,c,c,n,c ssp
+    run 0 -k link.so
+    expect '^linkage: 1 direct call, 1 of them through the PLT \(100\.0%\)$'
+    expect '^  PLT entries  *1$'
+    expect '^    to a function defined here  *0$'
+    expect '^    to a function defined elsewhere  *1$'
+    run 0 -k -v link.so
+    expect '^  defined elsewhere and called through the PLT:$'
+    expect '^ *1  __stack_chk_fail$'
+    run 0 -i -k link.so
+    expect '^linkage: 1 direct call'
     # Declared, two misses: the GOT target has no pad, the PLT target a
     # BTI j, the wrong flavour for a call. Printed without -v.
     mkelf bad.so 0x1 c,c,c,n,j,c,c,n,c

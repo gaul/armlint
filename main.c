@@ -72,6 +72,12 @@
 #define R_AARCH64_JUMP_SLOT 1026
 #define R_AARCH64_RELATIVE  1027
 #define R_AARCH64_IRELATIVE 1032
+#ifndef R_AARCH64_TLS_DTPMOD
+#define R_AARCH64_TLS_DTPMOD 1028
+#endif
+#ifndef R_AARCH64_TLSDESC
+#define R_AARCH64_TLSDESC   1031
+#endif
 #define ELF64_R_SYM(i)  ((uint32_t)((i) >> 32))
 #define ELF64_R_TYPE(i) ((uint32_t)((i) & 0xffffffffu))
 #define STB_LOCAL     0
@@ -2902,6 +2908,8 @@ static uint64_t g_func_bytes = 0;
 // -b: verify the ELF binary's BTI landing pads against the targets
 // its own metadata evidences (see check_elf_bti).
 static bool g_bti = false;
+// -k: also count the calls through the PLT and the loads from the GOT.
+static bool g_linkage = false;
 // Non-NULL in -i census mode: scan_code then tallies instead of
 // linting, and main prints the census in place of the findings report.
 static armlint_census *g_census = NULL;
@@ -4881,6 +4889,484 @@ static int scan_fat(FILE *f, const char *path, bool is_fat_64,
     return errors;
 }
 
+// === Link-level indirection census, -k ===
+//
+// What the link left indirect in an ELF executable or shared library:
+// the calls that go through a PLT entry and the loads that fetch an
+// address from the GOT, each split by whether the symbol behind it is
+// one the binary defines itself. A call through the PLT to a function
+// defined here, and a GOT load of data defined here, are the price of
+// leaving the symbol preemptible; a GOT load of an address no symbol
+// names is one the linker could have relaxed to ADRP and ADD. The
+// census counts sites, not executions, and is informational: it does
+// not change the exit status.
+
+struct link_reloc {
+    uint64_t offset;    // the slot the relocation fills
+    uint32_t type;
+    uint32_t sym;       // index in .dynsym, 0 for none
+};
+
+struct link_top {
+    uint32_t sites;
+    uint32_t sym;
+};
+
+static int link_reloc_cmp(const void *a, const void *b)
+{
+    const struct link_reloc *ra = a, *rb = b;
+    return ra->offset < rb->offset ? -1 : ra->offset > rb->offset ? 1 : 0;
+}
+
+static const struct link_reloc *link_reloc_find(const struct link_reloc *r,
+                                                size_t n, uint64_t offset)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (r[mid].offset < offset) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < n && r[lo].offset == offset ? &r[lo] : NULL;
+}
+
+// The symbols with sites, most first, for the lists the report closes
+// with; the names break ties so that the order is the binary's alone.
+static const char *g_link_names;
+static const Elf64_Sym *g_link_syms;
+
+static int link_top_cmp(const void *a, const void *b)
+{
+    const struct link_top *ta = a, *tb = b;
+    if (ta->sites != tb->sites) {
+        return ta->sites > tb->sites ? -1 : 1;
+    }
+    return strcmp(g_link_names + g_link_syms[ta->sym].st_name,
+                  g_link_names + g_link_syms[tb->sym].st_name);
+}
+
+static void link_print_top(const char *title, const uint32_t *sites,
+                           const Elf64_Sym *syms, size_t nsyms,
+                           const char *names, bool defined, size_t limit)
+{
+    struct link_top *top = malloc((nsyms == 0 ? 1 : nsyms) * sizeof(*top));
+    if (top == NULL) {
+        return;
+    }
+    size_t n = 0;
+    for (size_t s = 1; s < nsyms; s++) {
+        if (sites[s] != 0 && (syms[s].st_shndx != SHN_UNDEF) == defined) {
+            top[n].sites = sites[s];
+            top[n++].sym = (uint32_t)s;
+        }
+    }
+    g_link_names = names;
+    g_link_syms = syms;
+    qsort(top, n, sizeof(*top), link_top_cmp);
+    if (n > 0) {
+        printf("  %s:\n", title);
+    }
+    for (size_t k = 0; k < n && k < limit; k++) {
+        printf("    %8u  %s\n", top[k].sites, names + syms[top[k].sym].st_name);
+    }
+    if (n > limit) {
+        printf("    ... and %zu more%s\n", n - limit,
+            limit < 20 ? " (-v lists 20)" : "");
+    }
+    free(top);
+}
+
+static int check_elf_linkage(FILE *f, const char *path, uint64_t file_size,
+                             bool verbose)
+{
+    Elf64_Ehdr ehdr;
+    if (!read_at(f, 0, &ehdr, sizeof(ehdr))) {
+        fprintf(stderr, "%s: failed to read ELF header\n", path);
+        return -1;
+    }
+    uint64_t shnum = ehdr.e_shnum;
+    if (shnum == 0) {
+        printf("linkage: no section headers; nothing to count\n");
+        return 0;
+    }
+    // An object's calls and address loads are relocations the link has
+    // yet to decide.
+    if (ehdr.e_type == ET_REL) {
+        printf("linkage: a relocatable object is not linked; nothing to "
+            "count\n");
+        return 0;
+    }
+
+    int rc = -1;
+    char *shstr = NULL;
+    uint64_t shstrsize = 0;
+    Elf64_Sym *syms = NULL;
+    size_t nsyms = 0;
+    char *names = NULL;
+    struct link_reloc *relocs = NULL;
+    size_t nrelocs = 0, relocs_cap = 0;
+    uint64_t *plt_addr = NULL;      // the PLT entries, sorted by address
+    uint32_t *plt_sym = NULL;       // and the symbol each one calls
+    size_t nplt = 0, plt_cap = 0;
+    uint32_t *plt_sites = NULL, *got_sites = NULL;
+
+    Elf64_Shdr *sh = malloc(shnum * sizeof(*sh));
+    if (sh == NULL
+            || ehdr.e_shoff > file_size
+            || shnum > (file_size - ehdr.e_shoff) / sizeof(*sh)
+            || !read_at(f, (long)ehdr.e_shoff, sh, shnum * sizeof(*sh))) {
+        fprintf(stderr, "%s: failed to read section headers\n", path);
+        goto out;
+    }
+    if (ehdr.e_shstrndx != 0 && ehdr.e_shstrndx < shnum) {
+        shstr = (char *)load_section(f, &sh[ehdr.e_shstrndx], file_size);
+        if (shstr != NULL) {
+            shstrsize = sh[ehdr.e_shstrndx].sh_size;
+            shstr[shstrsize - 1] = '\0';
+        }
+    }
+    if (shstr == NULL) {
+        printf("linkage: no section names; nothing to count\n");
+        rc = 0;
+        goto out;
+    }
+
+    // The dynamic symbols, and every dynamic relocation by its slot.
+    uint64_t dynsym_index = shnum;
+    for (uint64_t i = 0; i < shnum && syms == NULL; i++) {
+        if (sh[i].sh_type != SHT_DYNSYM
+                || sh[i].sh_entsize != sizeof(Elf64_Sym)
+                || sh[i].sh_link >= shnum) {
+            continue;
+        }
+        syms = (Elf64_Sym *)load_section(f, &sh[i], file_size);
+        names = (char *)load_section(f, &sh[sh[i].sh_link], file_size);
+        uint64_t strsz = sh[sh[i].sh_link].sh_size;
+        if (syms == NULL || names == NULL || strsz == 0) {
+            free(syms);
+            free(names);
+            syms = NULL;
+            names = NULL;
+            continue;
+        }
+        names[strsz - 1] = '\0';
+        nsyms = sh[i].sh_size / sizeof(Elf64_Sym);
+        for (size_t s = 0; s < nsyms; s++) {
+            if (syms[s].st_name >= strsz) {
+                syms[s].st_name = (uint32_t)(strsz - 1);
+            }
+        }
+        dynsym_index = i;
+    }
+    plt_sites = calloc(nsyms == 0 ? 1 : nsyms, sizeof(*plt_sites));
+    got_sites = calloc(nsyms == 0 ? 1 : nsyms, sizeof(*got_sites));
+    if (plt_sites == NULL || got_sites == NULL) {
+        fprintf(stderr, "%s: failed to allocate the linkage census\n", path);
+        goto out;
+    }
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type != SHT_RELA || sh[i].sh_link != dynsym_index
+                || sh[i].sh_entsize != sizeof(Elf64_Rela)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        size_t nr = buf == NULL ? 0 : sh[i].sh_size / sizeof(Elf64_Rela);
+        for (size_t k = 0; k < nr; k++) {
+            Elf64_Rela rela;
+            memcpy(&rela, buf + k * sizeof(rela), sizeof(rela));
+            if (nrelocs == relocs_cap) {
+                size_t ncap = relocs_cap == 0 ? 256 : relocs_cap * 2;
+                struct link_reloc *nv = realloc(relocs, ncap * sizeof(*nv));
+                if (nv == NULL) {
+                    free(buf);
+                    fprintf(stderr, "%s: failed to allocate the linkage "
+                        "census\n", path);
+                    goto out;
+                }
+                relocs = nv;
+                relocs_cap = ncap;
+            }
+            uint32_t symi = ELF64_R_SYM(rela.r_info);
+            relocs[nrelocs].offset = rela.r_offset;
+            relocs[nrelocs].type = ELF64_R_TYPE(rela.r_info);
+            relocs[nrelocs++].sym = symi < nsyms ? symi : 0;
+        }
+        free(buf);
+    }
+    if (nrelocs > 0) {
+        qsort(relocs, nrelocs, sizeof(*relocs), link_reloc_cmp);
+    }
+
+    // The PLT entries: ADRP x16, <page> then LDR x17, [x16, #<off>],
+    // opened by a BTI c where the PLT is padded. The header's pair
+    // loads a slot no relocation fills and no call lands on.
+    size_t plt_here = 0, plt_bound = 0;
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type != SHT_PROGBITS || !(sh[i].sh_flags & SHF_EXECINSTR)
+                || sh[i].sh_name >= shstrsize
+                || !elf_is_plt(shstr + sh[i].sh_name)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        if (buf == NULL) {
+            continue;
+        }
+        for (uint64_t o = 0; o + 8 <= sh[i].sh_size; o += 4) {
+            uint32_t adrp, ldr;
+            memcpy(&adrp, buf + o, 4);
+            memcpy(&ldr, buf + o + 4, 4);
+            if ((adrp & 0x9F00001Fu) != 0x90000010u
+                    || (ldr & 0xFFC003FFu) != 0xF9400211u) {
+                continue;
+            }
+            uint64_t pc = sh[i].sh_addr + o;
+            int64_t imm = (int64_t)((uint64_t)(((adrp >> 5) & 0x7FFFFu) << 2
+                | ((adrp >> 29) & 3u)) << 43) >> 31;
+            uint64_t slot = (pc & ~(uint64_t)0xFFF) + (uint64_t)imm
+                + ((ldr >> 10) & 0xFFFu) * 8;
+            const struct link_reloc *r = link_reloc_find(relocs, nrelocs,
+                                                         slot);
+            if (r == NULL) {
+                continue;
+            }
+            uint32_t before = 0;
+            if (o >= 4) {
+                memcpy(&before, buf + o - 4, 4);
+            }
+            if (nplt == plt_cap) {
+                size_t ncap = plt_cap == 0 ? 256 : plt_cap * 2;
+                uint64_t *na = realloc(plt_addr, ncap * sizeof(*na));
+                if (na != NULL) {
+                    plt_addr = na;
+                }
+                uint32_t *ns = realloc(plt_sym, ncap * sizeof(*ns));
+                if (ns != NULL) {
+                    plt_sym = ns;
+                }
+                if (na == NULL || ns == NULL) {
+                    free(buf);
+                    fprintf(stderr, "%s: failed to allocate the linkage "
+                        "census\n", path);
+                    goto out;
+                }
+                plt_cap = ncap;
+            }
+            // A section's entries come in address order, and so do the
+            // sections of a linked binary; the lookup checks.
+            plt_addr[nplt] = before == BTI_C_WORD ? pc - 4 : pc;
+            plt_sym[nplt++] = r->sym;
+            plt_bound += r->sym != 0;
+            plt_here += r->sym != 0 && syms[r->sym].st_shndx != SHN_UNDEF;
+        }
+        free(buf);
+    }
+    bool plt_sorted = true;
+    for (size_t k = 1; k < nplt; k++) {
+        plt_sorted &= plt_addr[k - 1] < plt_addr[k];
+    }
+
+    // The GOT, by name: the dynamic table bounds only a part of it.
+    uint64_t got_lo[4], got_hi[4];
+    size_t ngot = 0;
+    for (uint64_t i = 0; i < shnum && ngot < 4; i++) {
+        if (sh[i].sh_name < shstrsize
+                && (strcmp(shstr + sh[i].sh_name, ".got") == 0
+                    || strcmp(shstr + sh[i].sh_name, ".got.plt") == 0)) {
+            got_lo[ngot] = sh[i].sh_addr;
+            got_hi[ngot++] = sh[i].sh_addr + sh[i].sh_size;
+        }
+    }
+
+    // The code. A register holds a known address from an ADRP, or an
+    // ADRP and an ADD of an immediate, until something may write it;
+    // a 64-bit LDR through it from the GOT is a load to classify.
+    size_t calls = 0, plt_calls = 0, plt_tails = 0;
+    size_t plt_to_here = 0, plt_to_far = 0, plt_to_none = 0;
+    size_t got_loads = 0, got_far = 0, got_here = 0, got_local = 0;
+    size_t got_tls = 0, got_guard = 0;
+    for (uint64_t i = 0; i < shnum; i++) {
+        if (sh[i].sh_type != SHT_PROGBITS || !(sh[i].sh_flags & SHF_EXECINSTR)
+                || sh[i].sh_name >= shstrsize
+                || elf_is_plt(shstr + sh[i].sh_name)) {
+            continue;
+        }
+        uint8_t *buf = load_section(f, &sh[i], file_size);
+        if (buf == NULL) {
+            continue;
+        }
+        uint64_t known[31];
+        uint32_t have = 0;      // bit r: known[r] holds x<r>
+        for (uint64_t o = 0; o + 4 <= sh[i].sh_size; o += 4) {
+            uint32_t w;
+            memcpy(&w, buf + o, 4);
+            uint64_t pc = sh[i].sh_addr + o;
+            uint32_t rd = w & 31u, rn = (w >> 5) & 31u;
+            if ((w & 0x7C000000u) == 0x14000000u) {     // b, bl
+                bool call = (w >> 31) != 0;
+                uint64_t target = pc
+                    + (uint64_t)((int64_t)((uint64_t)w << 38) >> 36);
+                calls += call;
+                size_t lo = 0, hi = plt_sorted ? nplt : 0;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (plt_addr[mid] < target) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (plt_sorted && lo < nplt && plt_addr[lo] == target) {
+                    uint32_t symi = plt_sym[lo];
+                    plt_calls += call;
+                    plt_tails += !call;
+                    if (symi == 0) {
+                        plt_to_none++;
+                    } else if (syms[symi].st_shndx != SHN_UNDEF) {
+                        plt_to_here++;
+                        plt_sites[symi]++;
+                    } else {
+                        plt_to_far++;
+                        plt_sites[symi]++;
+                    }
+                }
+                // A call keeps x19..x29; a branch ends the run.
+                have = call ? have & 0x3FF80000u : 0;
+                continue;
+            }
+            if ((w & 0xFE000000u) == 0xD6000000u) {     // br, blr, ret
+                have = ((w >> 21) & 3u) == 1u ? have & 0x3FF80000u : 0;
+                continue;
+            }
+            if ((w & 0xFF000010u) == 0x54000000u        // b.cond
+                    || (w & 0x7E000000u) == 0x34000000u // cbz, cbnz
+                    || (w & 0x7E000000u) == 0x36000000u) {  // tbz, tbnz
+                continue;
+            }
+            if ((w & 0x9F000000u) == 0x90000000u) {     // adrp
+                if (rd < 31) {
+                    int64_t imm = (int64_t)((uint64_t)(((w >> 5) & 0x7FFFFu)
+                        << 2 | ((w >> 29) & 3u)) << 43) >> 31;
+                    known[rd] = (pc & ~(uint64_t)0xFFF) + (uint64_t)imm;
+                    have |= 1u << rd;
+                }
+                continue;
+            }
+            if ((w & 0xFFC00000u) == 0x91000000u && rn < 31
+                    && (have >> rn & 1u) != 0) {        // add x, x, #imm
+                if (rd < 31) {
+                    known[rd] = known[rn] + ((w >> 10) & 0xFFFu);
+                    have |= 1u << rd;
+                }
+                continue;
+            }
+            if ((w & 0xFFC00000u) == 0xF9400000u && rn < 31
+                    && (have >> rn & 1u) != 0) {        // ldr x, [x, #imm]
+                uint64_t slot = known[rn] + ((w >> 10) & 0xFFFu) * 8;
+                bool in_got = false;
+                for (size_t g = 0; g < ngot; g++) {
+                    in_got |= slot >= got_lo[g] && slot < got_hi[g];
+                }
+                if (in_got) {
+                    const struct link_reloc *r =
+                        link_reloc_find(relocs, nrelocs, slot);
+                    got_loads++;
+                    if (r != NULL && r->type >= R_AARCH64_TLS_DTPMOD
+                            && r->type <= R_AARCH64_TLSDESC) {
+                        got_tls++;
+                    } else if (r == NULL || r->sym == 0) {
+                        got_local++;
+                    } else if (syms[r->sym].st_shndx != SHN_UNDEF) {
+                        got_here++;
+                        got_sites[r->sym]++;
+                    } else {
+                        got_far++;
+                        got_sites[r->sym]++;
+                        got_guard += strcmp(names + syms[r->sym].st_name,
+                                            "__stack_chk_guard") == 0;
+                    }
+                }
+            }
+            // Anything else may write the register its low field
+            // names, a load of a pair its second, and a writeback its
+            // base. A store only reads them, and forgetting what it
+            // reads loses a load to count and adds none.
+            if (rd < 31) {
+                have &= ~(1u << rd);
+            }
+            if ((w & 0x3A000000u) == 0x28000000u) {     // a pair
+                uint32_t rt2 = (w >> 10) & 31u;
+                if (rt2 < 31) {
+                    have &= ~(1u << rt2);
+                }
+                if ((w & 0x00800000u) != 0 && rn < 31) {
+                    have &= ~(1u << rn);
+                }
+            } else if ((w & 0x3B200400u) == 0x38000400u && rn < 31) {
+                have &= ~(1u << rn);                    // pre, post index
+            }
+        }
+        free(buf);
+    }
+
+    size_t through = plt_calls + plt_tails;
+    printf("linkage: %zu direct call%s, %zu of them through the PLT",
+        calls, calls == 1 ? "" : "s", plt_calls);
+    if (calls > 0) {
+        printf(" (%.1f%%)", 100.0 * (double)plt_calls / (double)calls);
+    }
+    printf("\n");
+    printf("  %-44s %9zu\n", "PLT entries", nplt);
+    printf("  %-44s %9zu\n", "  for a function defined here", plt_here);
+    printf("  %-44s %9zu\n", "calls and tail calls through the PLT",
+        through);
+    printf("  %-44s %9zu\n", "  to a function defined here", plt_to_here);
+    printf("  %-44s %9zu\n", "  to a function defined elsewhere", plt_to_far);
+    if (plt_to_none != 0) {
+        printf("  %-44s %9zu\n", "  to an indirect function", plt_to_none);
+    }
+    printf("  %-44s %9zu\n", "loads from the GOT", got_loads);
+    printf("  %-44s %9zu\n", "  of a symbol defined elsewhere", got_far);
+    if (got_guard != 0) {
+        printf("  %-44s %9zu\n", "    of them the stack guard", got_guard);
+    }
+    printf("  %-44s %9zu\n", "  of a symbol defined here", got_here);
+    printf("  %-44s %9zu\n", "  of an address no symbol names", got_local);
+    printf("  %-44s %9zu\n", "  of a thread-local offset or descriptor",
+        got_tls);
+    if (!plt_sorted) {
+        printf("  the PLT entries are out of address order; the calls "
+            "through them are not counted\n");
+    }
+    size_t limit = verbose ? 20 : 5;
+    link_print_top("defined here and called through the PLT", plt_sites,
+                   syms, nsyms, names, true, limit);
+    link_print_top("defined here and loaded from the GOT", got_sites,
+                   syms, nsyms, names, true, limit);
+    if (verbose) {
+        link_print_top("defined elsewhere and called through the PLT",
+                       plt_sites, syms, nsyms, names, false, limit);
+        link_print_top("defined elsewhere and loaded from the GOT",
+                       got_sites, syms, nsyms, names, false, limit);
+    }
+    (void)plt_bound;
+    rc = 0;
+
+out:
+    free(sh);
+    free(shstr);
+    free(syms);
+    free(names);
+    free(relocs);
+    free(plt_addr);
+    free(plt_sym);
+    free(plt_sites);
+    free(got_sites);
+    return rc;
+}
+
 // The command line. Every option has a long name, which is the
 // documented spelling, and a one-letter alias, kept because the
 // letters predate the names and scripts use them. The letters shared
@@ -4894,6 +5380,7 @@ enum option_id {
     OPT_ALL_BYTES,
     OPT_FUNCTION,
     OPT_BTI,
+    OPT_LINKAGE,
     OPT_ISA,
     OPT_REGISTERS,
     OPT_DUPLICATES,
@@ -4924,6 +5411,9 @@ static const struct option_spec options[] = {
      "scan only the function named FUNC"},
     {OPT_BTI, "-b", "--bti", NULL,
      "also verify the BTI landing pads (ELF)"},
+    {OPT_LINKAGE, "-k", "--linkage", NULL,
+     "also count the calls through the PLT and the loads\n"
+     "from the GOT (ELF)"},
     {OPT_ISA, "-i", "--isa", NULL,
      "an ISA census in place of the lint scan"},
     {OPT_REGISTERS, "-r", "--registers", NULL,
@@ -5169,6 +5659,10 @@ static int lint_file(const char *path, bool census, bool registers,
         fprintf(stderr, "%s: -b applies to ELF binaries\n", path);
         goto out;
     }
+    if (g_linkage && !is_elf) {
+        fprintf(stderr, "%s: -k applies to ELF binaries\n", path);
+        goto out;
+    }
     if (census || registers) {
         armlint_census_print(g_census, g_verbose);
         if (census && g_registers != NULL) {
@@ -5192,6 +5686,10 @@ static int lint_file(const char *path, bool census, bool registers,
             if (bti_errors < 0) {
                 goto out;
             }
+        }
+        if (g_linkage && check_elf_linkage(f, path, file_size,
+                                           g_verbose) < 0) {
+            goto out;
         }
         rc = bti_errors != 0;
     } else if (g_json) {
@@ -5229,6 +5727,12 @@ static int lint_file(const char *path, bool census, bool registers,
         if (g_bti) {
             bti_errors = check_elf_bti(f, path, file_size, g_verbose);
             if (bti_errors < 0) {
+                goto out;
+            }
+            printf("\n");
+        }
+        if (g_linkage) {
+            if (check_elf_linkage(f, path, file_size, g_verbose) < 0) {
                 goto out;
             }
             printf("\n");
@@ -5337,6 +5841,10 @@ int main(int argc, char **argv)
         case OPT_BTI:
             // Also verify the ELF binary's BTI landing pads.
             g_bti = true;
+            break;
+        case OPT_LINKAGE:
+            // Also count what the link left indirect.
+            g_linkage = true;
             break;
         case OPT_ISA:
             census = true;
@@ -5488,12 +5996,12 @@ int main(int argc, char **argv)
     }
     // --json owns stdout: --verbose would interleave per-finding text
     // with the document, and the census, --duplicates, --constants,
-    // --literals, --registers and --bti are other reports.
+    // --literals, --registers, --bti and --linkage are other reports.
     if (g_json && (g_verbose || census || dedup || constants || literals
-                   || registers || g_bti)) {
+                   || registers || g_bti || g_linkage)) {
         fprintf(stderr, "%s: --json cannot be combined with --verbose, "
-            "--isa, --registers, --duplicates, --constants, --literals "
-            "or --bti\n", argv[0]);
+            "--isa, --registers, --duplicates, --constants, --literals, "
+            "--bti or --linkage\n", argv[0]);
         return 2;
     }
 
