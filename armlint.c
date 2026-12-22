@@ -30661,6 +30661,31 @@ static void summary_add(armlint_summary *summary, const armlint_finding *f)
     }
 }
 
+void armlint_summary_merge(armlint_summary *into, const armlint_summary *from)
+{
+    if (into == NULL || from == NULL) {
+        return;
+    }
+    into->instructions += from->instructions;
+    into->skipped += from->skipped;
+    for (size_t i = 0; i < from->count; i++) {
+        size_t j = 0;
+        while (j < into->count
+               && strcmp(into->entries[j].name, from->entries[i].name) != 0) {
+            j++;
+        }
+        if (j < into->count) {
+            into->entries[j].count += from->entries[i].count;
+        } else if (into->count < ARMLINT_SUMMARY_MAX) {
+            // A finding's name is a string literal, so the pointer
+            // outlives `from`.
+            into->entries[into->count].name = from->entries[i].name;
+            into->entries[into->count].count = from->entries[i].count;
+            into->count++;
+        }
+    }
+}
+
 // The hint column of a by-value table: what would have encoded (the
 // misfit audit) or what did (the constant audit).
 typedef void (*misfit_hint_fn)(unsigned kind, unsigned width, uint64_t value,

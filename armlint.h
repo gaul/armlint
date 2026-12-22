@@ -4523,6 +4523,13 @@ size_t armlint_summary_instructions(const armlint_summary *summary);
 // so a clean count is not a clean sweep. 0 for a NULL summary.
 size_t armlint_summary_skipped(const armlint_summary *summary);
 
+// Add what `from` tallied to `into`: its findings by type, its
+// instructions and its skipped bytes. This is what totals the files of
+// a run that scans several. The by-function table and the constant
+// audits' by-value tables are left behind, since addresses in two files
+// do not name the same thing. A no-op when either is NULL.
+void armlint_summary_merge(armlint_summary *into, const armlint_summary *from);
+
 // What a word admits as a BTI landing pad, for the driver's -b
 // verification of an ELF binary's indirect branch targets. With
 // FEAT_BTI enforced (the GNU property note's BTI bit, which the loader

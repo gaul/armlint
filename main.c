@@ -2939,6 +2939,10 @@ static bool g_json = false;
 static bool g_json_begun = false;       // the opening line is out
 static bool g_json_any = false;         // a finding has been written
 static const char *g_json_path = NULL;
+// Several files: the documents are the elements of one array, and
+// g_json_docs counts those opened so far, for the comma between them.
+static bool g_json_many = false;
+static size_t g_json_docs = 0;
 static const char *g_json_section = ""; // the section being scanned
 static const char *g_json_slice = NULL; // the fat slice, when there is one
 
@@ -2983,6 +2987,9 @@ static void json_begin(void)
         return;
     }
     g_json_begun = true;
+    if (g_json_docs++ != 0) {
+        printf(",\n");
+    }
     printf("{\"file\": ");
     json_string(g_json_path);
     printf(",\n  \"findings\": [");
@@ -4918,7 +4925,7 @@ static const struct option_spec options[] = {
 
 static void usage(FILE *to, const char *argv0)
 {
-    fprintf(to, "usage: %s [OPTION]... <FILE>\n", argv0);
+    fprintf(to, "usage: %s [OPTION]... <FILE>...\n", argv0);
     for (size_t k = 0; k < sizeof options / sizeof options[0]; k++) {
         const struct option_spec *o = &options[k];
         char name[32];
@@ -4963,216 +4970,28 @@ static const struct option_spec *option_match(const char *arg,
     return NULL;
 }
 
-int main(int argc, char **argv)
+// The findings of every file of a run that names several, by type,
+// and their count: what the report closes with (see main). NULL for a
+// run of one file.
+static armlint_summary *g_total_summary = NULL;
+static size_t g_total_opportunities = 0;
+
+// Scan one file and print the report the flags ask for. Returns the
+// exit status the file earns alone. Everything the scan accumulates is
+// created here and destroyed before returning, so that each file of a
+// run that names several gets the report it would get alone.
+static int lint_file(const char *path, bool census, bool dedup,
+                     bool constants, bool literals)
 {
-    const char *path = NULL;
-    bool census = false;
-    bool dedup = false;
-    bool constants = false;
-    bool literals = false;
-    for (int i = 1; i < argc; i++) {
-        const char *value;
-        const struct option_spec *o = option_match(argv[i], &value);
-        if (o == NULL) {
-            if (path == NULL && argv[i][0] != '-') {
-                path = argv[i];
-                continue;
-            }
-            fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0],
-                argv[i]);
-            usage(stderr, argv[0]);
-            return 2;
-        }
-        if (o->arg == NULL && value != NULL) {
-            fprintf(stderr, "%s: %s takes no value\n", argv[0], o->lng);
-            return 2;
-        }
-        if (o->arg != NULL && value == NULL) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "%s: %s needs a value\n", argv[0], o->lng);
-                usage(stderr, argv[0]);
-                return 2;
-            }
-            value = argv[++i];
-        }
-        switch (o->id) {
-        case OPT_VERBOSE:
-            g_verbose = true;
-            break;
-        case OPT_ALL_BYTES:
-            // Scan every byte of every code section, including the
-            // bytes the symbol table places outside any function.
-            g_scan_all = true;
-            break;
-        case OPT_FUNCTION:
-            // Lint just the one function: every site spelling NAME.
-            g_func = value;
-            break;
-        case OPT_BTI:
-            // Also verify the ELF binary's BTI landing pads.
-            g_bti = true;
-            break;
-        case OPT_ISA:
-            census = true;
-            break;
-        case OPT_DUPLICATES:
-            // Report duplicate code: which functions are copies of
-            // one another, and which findings repeat across copies.
-            dedup = true;
-            break;
-        case OPT_CONSTANTS:
-            // Report the constants built by MOVZ/MOVN + MOVK chains,
-            // and those a function builds more than once.
-            constants = true;
-            break;
-        case OPT_LITERALS:
-            // Report the PC-relative literal loads, the pools they
-            // read, and the loads an immediate would replace.
-            literals = true;
-            break;
-        case OPT_JSON:
-            // The findings as one JSON document on stdout, in place
-            // of the human report (see json_finding).
-            g_json = true;
-            break;
-        case OPT_ASSUME:
-            // Enable ISA-extension-gated checks; suggestions may then
-            // use instructions the target must support. pauth also
-            // arms automatically on arm64e slices (see scan_macho),
-            // whose ABI mandates FEAT_PAuth; the rest stay opt-in.
-            if (strcmp(value, "cssc") == 0) {
-                g_features |= ARMLINT_FEATURE_CSSC;
-            } else if (strcmp(value, "lrcpc2") == 0) {
-                g_features |= ARMLINT_FEATURE_LRCPC2;
-            } else if (strcmp(value, "pauth") == 0) {
-                g_features |= ARMLINT_FEATURE_PAUTH;
-            } else if (strcmp(value, "lse") == 0) {
-                g_features |= ARMLINT_FEATURE_LSE;
-            } else if (strcmp(value, "cmpbr") == 0) {
-                g_features |= ARMLINT_FEATURE_CMPBR;
-            } else if (strcmp(value, "sha3") == 0) {
-                g_features |= ARMLINT_FEATURE_SHA3;
-            } else if (strcmp(value, "fp16") == 0) {
-                g_features |= ARMLINT_FEATURE_FP16;
-            } else if (strcmp(value, "v8") == 0) {
-                // Not an ISA extension but an input: a V8 JIT dump
-                // (v8dump2elf output from a pointer-compressed build).
-                // Asserts both of V8's stream invariants at once --
-                // x28 is the 4GB-aligned cage base, and every LDR XZR,
-                // (literal) word opens a constant pool the scans step
-                // over -- since neither is useful alone on such a dump
-                // (see ARMLINT_FEATURE_V8).
-                g_features |= ARMLINT_FEATURE_V8;
-            } else if (strcmp(value, "spidermonkey") == 0) {
-                // Likewise an input: a SpiderMonkey JIT dump
-                // (smdump2elf output), taken before Ion patches its
-                // inline-cache pointers over the all-ones literals
-                // they are loaded from (see ARMLINT_FEATURE_SMPATCH),
-                // and with an extended jump table that -l leaves out
-                // of the loads (see ARMLINT_FEATURE_SMJUMP).
-                g_features |= ARMLINT_FEATURE_SPIDERMONKEY;
-            } else if (strcmp(value, "aapcs64") == 0) {
-                // A fact about the code, like the two above: every
-                // call and return in it follows the procedure call
-                // standard, so the temporaries x9..x17 die there (see
-                // ARMLINT_FEATURE_AAPCS64).
-                g_features |= ARMLINT_FEATURE_AAPCS64;
-            } else {
-                fprintf(stderr, "%s: unknown --assume feature '%s' "
-                    "(known: cssc, lrcpc2, pauth, lse, cmpbr, "
-                    "sha3, fp16, v8, spidermonkey, aapcs64)\n",
-                    argv[0], value);
-                return 2;
-            }
-            break;
-        case OPT_ENABLE:
-            // Enable opt-in audit checks: review items -- missing
-            // hardening, a constant to renumber, an encoding that is
-            // suspected wrong -- rather than missed folds. The
-            // PAC audit also arms automatically on arm64e slices
-            // (see scan_macho); passing it here forces it on any
-            // slice, e.g. a plain arm64 binary built with pac-ret.
-            if (strcmp(value, "pac") == 0) {
-                g_features |= ARMLINT_AUDIT_PAC;
-            } else if (strcmp(value, "imm") == 0) {
-                g_features |= ARMLINT_AUDIT_IMM;
-            } else if (strcmp(value, "const") == 0) {
-                g_features |= ARMLINT_AUDIT_CONST;
-            } else if (strcmp(value, "correctness") == 0) {
-                g_features |= ARMLINT_AUDIT_CORRECTNESS;
-            } else if (strcmp(value, "fusion") == 0) {
-                g_features |= ARMLINT_AUDIT_FUSION;
-            } else {
-                fprintf(stderr, "%s: unknown --enable audit '%s' "
-                    "(known: pac, imm, const, correctness, fusion)\n",
-                    argv[0], value);
-                return 2;
-            }
-            break;
-        case OPT_SLICE:
-            // Which ARM64 slice of a universal binary to scan: "all",
-            // a fat_arch index, or a variant name such as arm64e.x1.
-            // Checked against the file's slices in scan_fat, and
-            // ignored for a thin Mach-O or ELF file, which has one.
-            g_slice = value;
-            break;
-        case OPT_LIBPATH: {
-            // Where -b looks for the libraries the binary loads, in
-            // order (see report_libraries).
-            const char **v = realloc(g_libpath,
-                                     (g_nlibpath + 1) * sizeof(*v));
-            if (v == NULL) {
-                fprintf(stderr, "%s: out of memory\n", argv[0]);
-                return 2;
-            }
-            g_libpath = v;
-            g_libpath[g_nlibpath++] = value;
-            break;
-        }
-        case OPT_HELP:
-            usage(stdout, argv[0]);
-            return 0;
-        }
-    }
-    if (path == NULL) {
-        usage(stderr, argv[0]);
-        return 2;
-    }
-
-    // The library walk reports beside the BTI verification, which
-    // reads the same notes.
-    if (g_nlibpath > 0 && !g_bti) {
-        fprintf(stderr, "%s: --library-path needs --bti\n", argv[0]);
-        return 2;
-    }
-    // --all-bytes widens the scan to every byte and --function narrows
-    // it to one function; combining them has no coherent meaning.
-    if (g_func != NULL && g_scan_all) {
-        fprintf(stderr, "%s: --all-bytes and --function are mutually "
-            "exclusive\n", argv[0]);
-        return 2;
-    }
-    // --json owns stdout: --verbose would interleave per-finding text
-    // with the document, and the census, --duplicates, --constants,
-    // --literals and --bti are other reports.
-    if (g_json && (g_verbose || census || dedup || constants || literals
-                   || g_bti)) {
-        fprintf(stderr, "%s: --json cannot be combined with --verbose, "
-            "--isa, --duplicates, --constants, --literals or --bti\n",
-            argv[0]);
-        return 2;
-    }
     g_json_path = path;
-
-    // A JIT dump's stubs and calls keep their engine's conventions.
-    if ((g_features & ARMLINT_FEATURE_AAPCS64) != 0
-            && (g_features & (ARMLINT_FEATURE_V8
-                              | ARMLINT_FEATURE_SPIDERMONKEY)) != 0) {
-        fprintf(stderr, "%s: -m aapcs64 cannot be combined with -m v8 or "
-            "-m spidermonkey: JIT code does not follow the procedure "
-            "call standard\n", argv[0]);
-        return 2;
-    }
+    g_json_begun = false;
+    g_json_any = false;
+    g_json_section = "";
+    g_json_slice = NULL;
+    g_restrict_symbols = 0;
+    g_relocated_words = 0;
+    g_func_sites = 0;
+    g_func_bytes = 0;
 
     FILE *f = fopen(path, "rb");
     if (f == NULL) {
@@ -5350,9 +5169,10 @@ int main(int argc, char **argv)
         }
         printf("  \"instructions\": %zu,\n"
                "  \"skipped\": %zu,\n"
-               "  \"opportunities\": %d\n}\n",
+               "  \"opportunities\": %d\n}%s",
             armlint_summary_instructions(g_summary),
-            armlint_summary_skipped(g_summary), errors);
+            armlint_summary_skipped(g_summary), errors,
+            g_json_many ? "" : "\n");
         rc = errors != 0;
     } else {
         armlint_summary_print(g_summary);
@@ -5386,19 +5206,296 @@ int main(int argc, char **argv)
         }
         printf("%d optimization opportunities in %zu instructions\n",
             errors, armlint_summary_instructions(g_summary));
+        armlint_summary_merge(g_total_summary, g_summary);
+        g_total_opportunities += (size_t)errors;
         rc = errors != 0 || bti_errors != 0;
     }
 
 out:
     armlint_census_destroy(g_census);
+    g_census = NULL;
     free(g_unwind_rows);
+    g_unwind_rows = NULL;
     armlint_summary_destroy(g_summary);
+    g_summary = NULL;
     armlint_dedup_destroy(g_dedup);
+    g_dedup = NULL;
     armlint_constants_destroy(g_constants);
+    g_constants = NULL;
     armlint_literals_destroy(g_literals);
+    g_literals = NULL;
     if (capstone_open) {
         cs_close(&handle);
     }
     fclose(f);
     return rc;
+}
+
+int main(int argc, char **argv)
+{
+    const char **paths = NULL;
+    size_t npaths = 0;
+    bool census = false;
+    bool dedup = false;
+    bool constants = false;
+    bool literals = false;
+    for (int i = 1; i < argc; i++) {
+        const char *value;
+        const struct option_spec *o = option_match(argv[i], &value);
+        if (o == NULL) {
+            if (argv[i][0] != '-') {
+                const char **v = realloc(paths,
+                                         (npaths + 1) * sizeof(*v));
+                if (v == NULL) {
+                    fprintf(stderr, "%s: out of memory\n", argv[0]);
+                    return 2;
+                }
+                paths = v;
+                paths[npaths++] = argv[i];
+                continue;
+            }
+            fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0],
+                argv[i]);
+            usage(stderr, argv[0]);
+            return 2;
+        }
+        if (o->arg == NULL && value != NULL) {
+            fprintf(stderr, "%s: %s takes no value\n", argv[0], o->lng);
+            return 2;
+        }
+        if (o->arg != NULL && value == NULL) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "%s: %s needs a value\n", argv[0], o->lng);
+                usage(stderr, argv[0]);
+                return 2;
+            }
+            value = argv[++i];
+        }
+        switch (o->id) {
+        case OPT_VERBOSE:
+            g_verbose = true;
+            break;
+        case OPT_ALL_BYTES:
+            // Scan every byte of every code section, including the
+            // bytes the symbol table places outside any function.
+            g_scan_all = true;
+            break;
+        case OPT_FUNCTION:
+            // Lint just the one function: every site spelling NAME.
+            g_func = value;
+            break;
+        case OPT_BTI:
+            // Also verify the ELF binary's BTI landing pads.
+            g_bti = true;
+            break;
+        case OPT_ISA:
+            census = true;
+            break;
+        case OPT_DUPLICATES:
+            // Report duplicate code: which functions are copies of
+            // one another, and which findings repeat across copies.
+            dedup = true;
+            break;
+        case OPT_CONSTANTS:
+            // Report the constants built by MOVZ/MOVN + MOVK chains,
+            // and those a function builds more than once.
+            constants = true;
+            break;
+        case OPT_LITERALS:
+            // Report the PC-relative literal loads, the pools they
+            // read, and the loads an immediate would replace.
+            literals = true;
+            break;
+        case OPT_JSON:
+            // The findings as one JSON document on stdout, in place
+            // of the human report (see json_finding).
+            g_json = true;
+            break;
+        case OPT_ASSUME:
+            // Enable ISA-extension-gated checks; suggestions may then
+            // use instructions the target must support. pauth also
+            // arms automatically on arm64e slices (see scan_macho),
+            // whose ABI mandates FEAT_PAuth; the rest stay opt-in.
+            if (strcmp(value, "cssc") == 0) {
+                g_features |= ARMLINT_FEATURE_CSSC;
+            } else if (strcmp(value, "lrcpc2") == 0) {
+                g_features |= ARMLINT_FEATURE_LRCPC2;
+            } else if (strcmp(value, "pauth") == 0) {
+                g_features |= ARMLINT_FEATURE_PAUTH;
+            } else if (strcmp(value, "lse") == 0) {
+                g_features |= ARMLINT_FEATURE_LSE;
+            } else if (strcmp(value, "cmpbr") == 0) {
+                g_features |= ARMLINT_FEATURE_CMPBR;
+            } else if (strcmp(value, "sha3") == 0) {
+                g_features |= ARMLINT_FEATURE_SHA3;
+            } else if (strcmp(value, "fp16") == 0) {
+                g_features |= ARMLINT_FEATURE_FP16;
+            } else if (strcmp(value, "v8") == 0) {
+                // Not an ISA extension but an input: a V8 JIT dump
+                // (v8dump2elf output from a pointer-compressed build).
+                // Asserts both of V8's stream invariants at once --
+                // x28 is the 4GB-aligned cage base, and every LDR XZR,
+                // (literal) word opens a constant pool the scans step
+                // over -- since neither is useful alone on such a dump
+                // (see ARMLINT_FEATURE_V8).
+                g_features |= ARMLINT_FEATURE_V8;
+            } else if (strcmp(value, "spidermonkey") == 0) {
+                // Likewise an input: a SpiderMonkey JIT dump
+                // (smdump2elf output), taken before Ion patches its
+                // inline-cache pointers over the all-ones literals
+                // they are loaded from (see ARMLINT_FEATURE_SMPATCH),
+                // and with an extended jump table that -l leaves out
+                // of the loads (see ARMLINT_FEATURE_SMJUMP).
+                g_features |= ARMLINT_FEATURE_SPIDERMONKEY;
+            } else if (strcmp(value, "aapcs64") == 0) {
+                // A fact about the code, like the two above: every
+                // call and return in it follows the procedure call
+                // standard, so the temporaries x9..x17 die there (see
+                // ARMLINT_FEATURE_AAPCS64).
+                g_features |= ARMLINT_FEATURE_AAPCS64;
+            } else {
+                fprintf(stderr, "%s: unknown --assume feature '%s' "
+                    "(known: cssc, lrcpc2, pauth, lse, cmpbr, "
+                    "sha3, fp16, v8, spidermonkey, aapcs64)\n",
+                    argv[0], value);
+                return 2;
+            }
+            break;
+        case OPT_ENABLE:
+            // Enable opt-in audit checks: review items -- missing
+            // hardening, a constant to renumber, an encoding that is
+            // suspected wrong -- rather than missed folds. The
+            // PAC audit also arms automatically on arm64e slices
+            // (see scan_macho); passing it here forces it on any
+            // slice, e.g. a plain arm64 binary built with pac-ret.
+            if (strcmp(value, "pac") == 0) {
+                g_features |= ARMLINT_AUDIT_PAC;
+            } else if (strcmp(value, "imm") == 0) {
+                g_features |= ARMLINT_AUDIT_IMM;
+            } else if (strcmp(value, "const") == 0) {
+                g_features |= ARMLINT_AUDIT_CONST;
+            } else if (strcmp(value, "correctness") == 0) {
+                g_features |= ARMLINT_AUDIT_CORRECTNESS;
+            } else if (strcmp(value, "fusion") == 0) {
+                g_features |= ARMLINT_AUDIT_FUSION;
+            } else {
+                fprintf(stderr, "%s: unknown --enable audit '%s' "
+                    "(known: pac, imm, const, correctness, fusion)\n",
+                    argv[0], value);
+                return 2;
+            }
+            break;
+        case OPT_SLICE:
+            // Which ARM64 slice of a universal binary to scan: "all",
+            // a fat_arch index, or a variant name such as arm64e.x1.
+            // Checked against the file's slices in scan_fat, and
+            // ignored for a thin Mach-O or ELF file, which has one.
+            g_slice = value;
+            break;
+        case OPT_LIBPATH: {
+            // Where -b looks for the libraries the binary loads, in
+            // order (see report_libraries).
+            const char **v = realloc(g_libpath,
+                                     (g_nlibpath + 1) * sizeof(*v));
+            if (v == NULL) {
+                fprintf(stderr, "%s: out of memory\n", argv[0]);
+                return 2;
+            }
+            g_libpath = v;
+            g_libpath[g_nlibpath++] = value;
+            break;
+        }
+        case OPT_HELP:
+            usage(stdout, argv[0]);
+            return 0;
+        }
+    }
+    if (npaths == 0) {
+        usage(stderr, argv[0]);
+        return 2;
+    }
+
+    // The library walk reports beside the BTI verification, which
+    // reads the same notes.
+    if (g_nlibpath > 0 && !g_bti) {
+        fprintf(stderr, "%s: --library-path needs --bti\n", argv[0]);
+        return 2;
+    }
+    // --all-bytes widens the scan to every byte and --function narrows
+    // it to one function; combining them has no coherent meaning.
+    if (g_func != NULL && g_scan_all) {
+        fprintf(stderr, "%s: --all-bytes and --function are mutually "
+            "exclusive\n", argv[0]);
+        return 2;
+    }
+    // --json owns stdout: --verbose would interleave per-finding text
+    // with the document, and the census, --duplicates, --constants,
+    // --literals and --bti are other reports.
+    if (g_json && (g_verbose || census || dedup || constants || literals
+                   || g_bti)) {
+        fprintf(stderr, "%s: --json cannot be combined with --verbose, "
+            "--isa, --duplicates, --constants, --literals or --bti\n",
+            argv[0]);
+        return 2;
+    }
+
+    // A JIT dump's stubs and calls keep their engine's conventions.
+    if ((g_features & ARMLINT_FEATURE_AAPCS64) != 0
+            && (g_features & (ARMLINT_FEATURE_V8
+                              | ARMLINT_FEATURE_SPIDERMONKEY)) != 0) {
+        fprintf(stderr, "%s: -m aapcs64 cannot be combined with -m v8 or "
+            "-m spidermonkey: JIT code does not follow the procedure "
+            "call standard\n", argv[0]);
+        return 2;
+    }
+
+    // Several files may be named, and each gets the report it would
+    // get alone. The human report heads each with its name and closes
+    // with the findings of all of them by type, which is the corpus
+    // question a survey asks; --json makes the documents the elements
+    // of one array, a file that could not be read leaving no element.
+    // The exit status is the worst any file earned.
+    bool many = npaths > 1;
+    g_json_many = g_json && many;
+    if (many && !g_json && !census) {
+        g_total_summary = armlint_summary_create();
+    }
+    if (g_json_many) {
+        printf("[\n");
+    }
+    int worst = 0;
+    size_t failed = 0;
+    for (size_t k = 0; k < npaths; k++) {
+        if (many && !g_json) {
+            printf("%s==> %s <==\n", k == 0 ? "" : "\n", paths[k]);
+        }
+        // Keep each file's diagnostics on stderr beside its report.
+        fflush(stdout);
+        int rc = lint_file(paths[k], census, dedup, constants, literals);
+        fflush(stdout);
+        if (rc == 2) {
+            failed++;
+        }
+        if (rc > worst) {
+            worst = rc;
+        }
+    }
+    if (g_json_many) {
+        printf("\n]\n");
+    }
+    if (many && !g_json && !census) {
+        printf("\n==> %zu files <==\n", npaths);
+        armlint_summary_print(g_total_summary);
+        printf("%zu optimization opportunities in %zu instructions",
+            g_total_opportunities,
+            armlint_summary_instructions(g_total_summary));
+        if (failed != 0) {
+            printf(" (%zu file%s could not be scanned)", failed,
+                failed == 1 ? "" : "s");
+        }
+        printf("\n");
+    }
+    armlint_summary_destroy(g_total_summary);
+    free(paths);
+    return worst;
 }

@@ -119,6 +119,26 @@ set -e
 [ -s "$T/reject.out" ] && fail "--json wrote a partial document for a non-binary input"
 [ "$reject_rc" = 2 ] || fail "a rejected file exited $reject_rc, not 2"
 
+# Several files make the documents the elements of one array, in the
+# order named; a file that cannot be read leaves no element and fails
+# the run.
+set +e
+(cd "$T" && "$ROOT/armlint" --json fixture.o missing.o fixture.o) >"$T/many.json" 2>/dev/null
+many_rc=$?
+set -e
+[ "$many_rc" = 2 ] || fail "--json with an unreadable file exited $many_rc, not 2"
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$T/many.json" "$T/out.json" <<'PYEOF' || fail "several files are not an array of documents"
+import json
+import sys
+
+many = json.load(open(sys.argv[1]))
+one = json.load(open(sys.argv[2]))
+assert isinstance(many, list) and len(many) == 2, many
+assert many[0] == one and many[1] == one
+PYEOF
+fi
+
 # The grep convention end to end: a clean fixture exits 0.
 printf '    .text\n    .globl _main\n_main:\n    ret\n' >"$T/clean.s"
 if clang "${CC_FLAGS[@]}" -c -o "$T/clean.o" "$T/clean.s" 2>/dev/null; then

@@ -959,6 +959,32 @@ else
     echo "driver_test: no python3, skipping the unwind table checks" >&2
 fi
 
+# Several files: each gets the report it would get alone under a
+# ==> FILE <== heading, the run closes with the findings of all of them
+# by type, and the exit status is the worst any file earned. One file
+# keeps the report it always had.
+run 1 sized.o
+reject '^==> '
+run 1 sized.o reloc.o
+expect '^==> sized\.o <==$'
+expect '^==> reloc\.o <==$'
+expect '^1 optimization opportunities in 2 instructions$'
+expect '^1 optimization opportunities in 4 instructions$'
+expect '^==> 2 files <==$'
+expect '^2 optimization opportunities in 6 instructions$'
+# The same file twice is tallied twice, and options stand anywhere.
+run 1 sized.o -A sized.o
+expect '^4 optimization opportunities in 8 instructions$'
+# A file that cannot be read fails the run without stopping it.
+run 2 sized.o missing.o reloc.o
+expect_err '^missing\.o: '
+expect '^==> reloc\.o <==$'
+expect '^2 optimization opportunities in 6 instructions \(1 file could not be scanned\)$'
+# The census has no total to close with.
+run 0 -i sized.o reloc.o
+expect '^==> reloc\.o <==$'
+reject '^==> 2 files <==$'
+
 if [ "$FAIL" -eq 0 ]; then
     echo "driver: passed"
     exit 0

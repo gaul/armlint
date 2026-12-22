@@ -284,6 +284,12 @@ and `-b` are separate reports whose output would interleave with it, and
 the driver refuses the combination rather than choosing for the
 caller.
 
+When several files are named, the documents are the elements of one
+array, in the order the files were named. One file keeps the bare
+document, so a consumer written for it still parses. A file the
+driver rejects leaves no element, and the exit status is the worst
+any file earned.
+
 ## Tests
 
 Two test suites are available. `make test` runs the unit tests against

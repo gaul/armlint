@@ -27514,6 +27514,15 @@ static void test_finding_callback(void)
     assert(check_instructions(g_handle, code, sizeof(code), 0x1000, false,
                               NULL, 0, NULL, 0, NULL, NULL) == n);
     assert(armlint_summary_skipped(NULL) == 0);
+    // Merging totals the runs of several summaries; NULL is a no-op.
+    armlint_summary *total = armlint_summary_create();
+    armlint_summary_merge(total, summary);
+    armlint_summary_merge(total, summary);
+    armlint_summary_merge(total, NULL);
+    armlint_summary_merge(NULL, summary);
+    assert(armlint_summary_instructions(total) == 8);
+    assert(armlint_summary_skipped(total) == 8);
+    armlint_summary_destroy(total);
     armlint_summary_destroy(summary);
 
     // The lookup names what the annotation would: the greatest anchor
