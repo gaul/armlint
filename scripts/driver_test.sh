@@ -195,7 +195,8 @@ expect_err 'mutually exclusive'
 
 # Every option has a long name, which spells the same run as its
 # letter, with the value as the next argument or joined by '='.
-for pair in -v:--verbose -A:--all-bytes -i:--isa -d:--duplicates \
+for pair in -v:--verbose -A:--all-bytes -i:--isa -r:--registers \
+        -d:--duplicates \
         -c:--constants -l:--literals -b:--bti '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
@@ -219,6 +220,7 @@ done
 run 0 --help
 expect '^  -c, --constants'
 expect '^  -l, --literals'
+expect '^  -r, --registers'
 run 0 -h
 expect 'usage:'
 run 2
@@ -958,6 +960,27 @@ if command -v python3 >/dev/null 2>&1; then
 else
     echo "driver_test: no python3, skipping the unwind table checks" >&2
 fi
+
+# -r: the register census replaces the lint scan, covers what the lint
+# scan would, and never sets the exit status. csel x1, x2, x2 names x2
+# twice in one instruction, and ret reads an x30 it does not show.
+echo "register census:"
+run 0 -r sized.o
+expect '^register census: 2 instructions, 0 undecodable words skipped$'
+expect '^    x1  +1  50\.0%  +1  +0  +0  +0  +1$'
+expect '^    x2  +1  50\.0%  +2  +0  +0  +0  +2$'
+expect '^    x0-x7  +1  50\.0%  arguments and results$'
+expect '^  implicit x30: 0 calls write it and 1 returns read it without showing it$'
+reject 'optimization opportunities'
+run 0 -r -A sized.o
+expect '^register census: 4 instructions, '
+# Beside the ISA census, which comes first.
+run 0 -i -r sized.o
+expect '^ISA census: '
+expect '^register census: 2 instructions, '
+# A relocated call still names its registers.
+run 0 -r reloc.o
+expect '^  implicit x30: 1 calls write it '
 
 # Several files: each gets the report it would get alone under a
 # ==> FILE <== heading, the run closes with the findings of all of them

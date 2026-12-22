@@ -198,6 +198,7 @@ described in [modes.md](modes.md):
 | --- | --- |
 | [`-b`, `--bti`](modes.md#bti-landing-pad-verification--b---bti) | whether every indirect-branch target the binary evidences has the `bti` landing pad its BTI note promises |
 | [`-i`, `--isa`](modes.md#isa-census--i---isa) | every instruction by the extension it requires and the architecture version that mandates it: what the binary was compiled for |
+| [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, by role, width and class in the procedure call standard, and the callee-saved registers it stores and reloads |
 | [`-a pac`](modes.md#audits--a---enable) | return addresses spilled unsigned and unauthenticated or zero-discriminator indirect branches |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm---enable-imm) | materialized constants that miss their consumer's immediate encoding, by value: the renumbering worklist |
 | [`-a const`](modes.md#constant-audit--a-const---enable-const) | materialized constants their consumer could have taken as an immediate, by value |
@@ -302,8 +303,8 @@ universal/fat Mach-O) directly:
 
 Every option has a long name and a one-letter alias, and `armlint
 --help` prints the table. The letters shared with x86lint (`-v`, `-A`,
-`-f`, `-i`, `-c`, `-m`, `-a` and `--json`) mean the same thing in both
-tools, and so do their long names. A value follows its option as the
+`-f`, `-i`, `-r`, `-c`, `-m`, `-a` and `--json`) mean the same thing in
+both tools, and so do their long names. A value follows its option as the
 next argument or joined with `=` (`--function=_main`), and options are
 read wherever they stand among the files.
 
@@ -314,6 +315,7 @@ read wherever they stand among the files.
 | `-f FUNC`, `--function FUNC` | scan only the function named FUNC |
 | `-b`, `--bti` | also verify the BTI landing pads (ELF) |
 | `-i`, `--isa` | an ISA census in place of the lint scan |
+| `-r`, `--registers` | a register census in place of the lint scan |
 | `-d`, `--duplicates` | also report the functions that copy one another |
 | `-c`, `--constants` | also report the constants MOVZ/MOVK chains build |
 | `-l`, `--literals` | also report the literal pools and their loads |
@@ -427,8 +429,8 @@ when any opportunity is found, 2 on a tool failure (a bad invocation,
 an unreadable or malformed file) -- so armlint can gate a compiler
 test suite and CI can tell a dirty scan from a broken run. With
 several files it is the worst any file earned. `-b` findings set the
-exit status like any other; the `-i` census, `-d`, `-c` and `-l`
-reports are informational and never set it.
+exit status like any other; the `-i` and `-r` censuses and the `-d`,
+`-c` and `-l` reports are informational and never set it.
 
 ## Design
 

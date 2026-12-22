@@ -5111,6 +5111,75 @@ bool armlint_literals_lookup(const armlint_literals *literals,
                              unsigned nbytes, uint64_t lo, uint64_t hi,
                              armlint_literal_tally *out);
 
+// === Register census ===
+//
+// Which architectural registers the code names, in what role and at
+// what width (the driver's -r). A64 names every general register with
+// the same five bits, so what a register costs is set by the procedure
+// call standard instead: the census groups the registers by their
+// class there and counts the loads and stores of the callee-saved ones
+// through sp. Opaque; created and destroyed by the caller.
+typedef struct armlint_registers armlint_registers;
+
+armlint_registers *armlint_registers_create(void);
+void armlint_registers_destroy(armlint_registers *registers);
+
+// Tally inst[0..len) at base_addr, decoding every word; a word that
+// does not decode is counted as skipped, and under
+// ARMLINT_FEATURE_V8POOL a constant pool is stepped over. May be called
+// once per range. The tally is read from Capstone's operand model, so
+// it counts what the disassembly names: an alias that hides the zero
+// register does not name it.
+void armlint_registers_scan(armlint_registers *registers, csh handle,
+                            const uint8_t *inst, size_t len,
+                            uint64_t base_addr, unsigned features);
+
+// Print the census. verbose adds a row for each FP/SIMD register and
+// the first sites naming x18.
+void armlint_registers_print(const armlint_registers *registers,
+                             bool verbose);
+
+uint64_t armlint_registers_instructions(const armlint_registers *registers);
+uint64_t armlint_registers_skipped(const armlint_registers *registers);
+
+// A general register is numbered 0..30, sp ARMLINT_REG_SP and the zero
+// register ARMLINT_REG_ZR.
+#define ARMLINT_REG_SP 31u
+#define ARMLINT_REG_ZR 32u
+
+// Instructions naming reg, each counted once.
+uint64_t armlint_registers_named(const armlint_registers *registers,
+                                 unsigned reg);
+
+// References to reg in one role, counted per operand, so that
+// `add x0, x0, x1` names x0 twice: a register operand, the base of a
+// memory operand, or its index.
+enum {
+    ARMLINT_REG_OPERAND,
+    ARMLINT_REG_BASE,
+    ARMLINT_REG_INDEX,
+};
+uint64_t armlint_registers_references(const armlint_registers *registers,
+                                      unsigned reg, unsigned role);
+
+// References to reg at its 64-bit (x) or 32-bit width.
+uint64_t armlint_registers_width(const armlint_registers *registers,
+                                 unsigned reg, bool x);
+
+// Instructions naming FP/SIMD register reg (0..31) through any view.
+uint64_t armlint_registers_vector(const armlint_registers *registers,
+                                  unsigned reg);
+
+// The x30 the operands do not show: the calls that write it (BL, BLR
+// and its authenticating forms), or the returns that read it.
+uint64_t armlint_registers_implicit(const armlint_registers *registers,
+                                    bool returns);
+
+// Callee-saved registers stored to (or loaded from) the stack through
+// sp: x19-x28, or with fp the D views of v8-v15.
+uint64_t armlint_registers_stack(const armlint_registers *registers,
+                                 bool fp, bool loads);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

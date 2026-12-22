@@ -2916,6 +2916,10 @@ static armlint_constants *g_constants = NULL;
 // the pools they read, and main prints the literal report after the
 // constant report.
 static armlint_literals *g_literals = NULL;
+// Non-NULL under -r: scan_code tallies the registers every range
+// names, in place of the lint scan, and main prints the register
+// census (after the ISA census, under -i).
+static armlint_registers *g_registers = NULL;
 
 // --json: the findings as a machine-readable stream, for a consumer
 // that joins them against something else keyed by address -- most
@@ -3581,6 +3585,27 @@ static int scan_code(FILE *f, const char *path, long base_offset,
     // -l reads the pools, which sit between the functions as often as
     // inside them, and an object's relocated entries: before either is
     // masked. code_range is two uint64_t, the pairs it takes.
+    // The register census reads the words as they are in the file: a
+    // relocated call or address still names its registers.
+    if (g_registers != NULL) {
+        if (restricted) {
+            for (size_t k = 0; k < nkeep; k++) {
+                uint64_t start = keep[k].start & ~(uint64_t)3;
+                uint64_t end = (keep[k].end + 3) & ~(uint64_t)3;
+                if (end > aligned) {
+                    end = aligned;
+                }
+                if (start < end) {
+                    armlint_registers_scan(g_registers, handle, buf + start,
+                                           end - start, vmaddr + start,
+                                           features);
+                }
+            }
+        } else {
+            armlint_registers_scan(g_registers, handle, buf, aligned,
+                                   vmaddr, features);
+        }
+    }
     if (g_literals != NULL
             && !armlint_literals_scan(g_literals, buf, aligned, vmaddr,
                                       features,
@@ -3644,6 +3669,8 @@ static int scan_code(FILE *f, const char *path, long base_offset,
             armlint_census_scan(g_census, handle, buf, aligned, vmaddr,
                                 g_features, symbols, nsymbols);
         }
+        n = 0;
+    } else if (g_registers != NULL) {
         n = 0;
     } else {
         struct json_ctx jctx = { symbols, nsymbols };
@@ -4857,7 +4884,7 @@ static int scan_fat(FILE *f, const char *path, bool is_fat_64,
 // The command line. Every option has a long name, which is the
 // documented spelling, and a one-letter alias, kept because the
 // letters predate the names and scripts use them. The letters shared
-// with x86lint (-v, -A, -f, -i, -c, -m, -a and --json) mean the same
+// with x86lint (-v, -A, -f, -i, -r, -c, -m, -a and --json) mean the same
 // thing in both tools, so a reader of one report can read the other,
 // and so do the long names. This table is also what --help and a
 // usage error print, so no option can be parsed without being
@@ -4868,6 +4895,7 @@ enum option_id {
     OPT_FUNCTION,
     OPT_BTI,
     OPT_ISA,
+    OPT_REGISTERS,
     OPT_DUPLICATES,
     OPT_CONSTANTS,
     OPT_LITERALS,
@@ -4898,6 +4926,8 @@ static const struct option_spec options[] = {
      "also verify the BTI landing pads (ELF)"},
     {OPT_ISA, "-i", "--isa", NULL,
      "an ISA census in place of the lint scan"},
+    {OPT_REGISTERS, "-r", "--registers", NULL,
+     "a register census in place of the lint scan"},
     {OPT_DUPLICATES, "-d", "--duplicates", NULL,
      "also report the functions that copy one another"},
     {OPT_CONSTANTS, "-c", "--constants", NULL,
@@ -4980,8 +5010,8 @@ static size_t g_total_opportunities = 0;
 // exit status the file earns alone. Everything the scan accumulates is
 // created here and destroyed before returning, so that each file of a
 // run that names several gets the report it would get alone.
-static int lint_file(const char *path, bool census, bool dedup,
-                     bool constants, bool literals)
+static int lint_file(const char *path, bool census, bool registers,
+                     bool dedup, bool constants, bool literals)
 {
     g_json_path = path;
     g_json_begun = false;
@@ -5059,7 +5089,7 @@ static int lint_file(const char *path, bool census, bool dedup,
                 "tables\n", path);
             goto out;
         }
-        if (!census) {
+        if (!census && !registers) {
             armlint_summary_set_dedup(g_summary, g_dedup);
         }
     }
@@ -5069,6 +5099,17 @@ static int lint_file(const char *path, bool census, bool dedup,
         g_constants = armlint_constants_create();
         if (g_constants == NULL) {
             fprintf(stderr, "%s: failed to allocate the constant tables\n",
+                path);
+            goto out;
+        }
+    }
+
+    // And the register census, which like the ISA census is the
+    // whole report.
+    if (registers) {
+        g_registers = armlint_registers_create();
+        if (g_registers == NULL) {
+            fprintf(stderr, "%s: failed to allocate the register census\n",
                 path);
             goto out;
         }
@@ -5127,14 +5168,19 @@ static int lint_file(const char *path, bool census, bool dedup,
         fprintf(stderr, "%s: -b applies to ELF binaries\n", path);
         goto out;
     }
-    if (census) {
+    if (census || registers) {
         armlint_census_print(g_census, g_verbose);
+        if (census && g_registers != NULL) {
+            printf("\n");
+        }
+        armlint_registers_print(g_registers, g_verbose);
         if (g_func != NULL) {
             printf("  scan restricted to function '%s': %zu site%s, "
                 "%" PRIu64 " bytes\n", g_func, g_func_sites,
                 g_func_sites == 1 ? "" : "s", g_func_bytes);
         }
-        if (g_dedup != NULL || g_constants != NULL || g_literals != NULL) {
+        if (census && (g_dedup != NULL || g_constants != NULL
+                       || g_literals != NULL)) {
             printf("\n");
         }
         armlint_dedup_print(g_dedup, g_verbose);
@@ -5224,6 +5270,8 @@ out:
     g_constants = NULL;
     armlint_literals_destroy(g_literals);
     g_literals = NULL;
+    armlint_registers_destroy(g_registers);
+    g_registers = NULL;
     if (capstone_open) {
         cs_close(&handle);
     }
@@ -5239,6 +5287,7 @@ int main(int argc, char **argv)
     bool dedup = false;
     bool constants = false;
     bool literals = false;
+    bool registers = false;
     for (int i = 1; i < argc; i++) {
         const char *value;
         const struct option_spec *o = option_match(argv[i], &value);
@@ -5290,6 +5339,11 @@ int main(int argc, char **argv)
             break;
         case OPT_ISA:
             census = true;
+            break;
+        case OPT_REGISTERS:
+            // Which registers the code names, by role, width and
+            // class in the procedure call standard.
+            registers = true;
             break;
         case OPT_DUPLICATES:
             // Report duplicate code: which functions are copies of
@@ -5430,12 +5484,12 @@ int main(int argc, char **argv)
     }
     // --json owns stdout: --verbose would interleave per-finding text
     // with the document, and the census, --duplicates, --constants,
-    // --literals and --bti are other reports.
+    // --literals, --registers and --bti are other reports.
     if (g_json && (g_verbose || census || dedup || constants || literals
-                   || g_bti)) {
+                   || registers || g_bti)) {
         fprintf(stderr, "%s: --json cannot be combined with --verbose, "
-            "--isa, --duplicates, --constants, --literals or --bti\n",
-            argv[0]);
+            "--isa, --registers, --duplicates, --constants, --literals "
+            "or --bti\n", argv[0]);
         return 2;
     }
 
@@ -5457,7 +5511,7 @@ int main(int argc, char **argv)
     // The exit status is the worst any file earned.
     bool many = npaths > 1;
     g_json_many = g_json && many;
-    if (many && !g_json && !census) {
+    if (many && !g_json && !census && !registers) {
         g_total_summary = armlint_summary_create();
     }
     if (g_json_many) {
@@ -5471,7 +5525,8 @@ int main(int argc, char **argv)
         }
         // Keep each file's diagnostics on stderr beside its report.
         fflush(stdout);
-        int rc = lint_file(paths[k], census, dedup, constants, literals);
+        int rc = lint_file(paths[k], census, registers, dedup, constants,
+                           literals);
         fflush(stdout);
         if (rc == 2) {
             failed++;
@@ -5483,7 +5538,7 @@ int main(int argc, char **argv)
     if (g_json_many) {
         printf("\n]\n");
     }
-    if (many && !g_json && !census) {
+    if (many && !g_json && !census && !registers) {
         printf("\n==> %zu files <==\n", npaths);
         armlint_summary_print(g_total_summary);
         printf("%zu optimization opportunities in %zu instructions",

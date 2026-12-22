@@ -37958,3 +37958,466 @@ void armlint_literals_print(const armlint_literals *literals, bool verbose)
     }
     printf("\n");
 }
+
+// === Register census ===
+//
+// Which architectural registers the code names, in what role and at
+// what width: x86lint's and riscvlint's -r, with the axes AArch64 has.
+// A64 gives every general register the same five-bit field, so no
+// register costs more bytes to name than another. What a register
+// costs here is set by the procedure call standard: x19-x28 and the
+// low halves of v8-v15 must be saved and restored by a function that
+// writes them, x18 belongs to the platform, and x16 and x17 may be
+// overwritten by any veneer. The census therefore groups the registers
+// by their class in the standard and counts the stores and loads of
+// the callee-saved ones through sp.
+//
+// The table is read from Capstone's operand model, because the
+// question is what the disassembly names: an alias that hides the zero
+// register (`cmp x0, x1`, `mov x0, x1`) does not name it. The one
+// thing that model leaves out, the x30 a call writes and a `ret` reads
+// without showing it, is counted on its own line by raw decode rather
+// than folded into x30's row.
+
+#define REG_SP 31
+#define REG_ZR 32
+#define REG_ROWS 33
+#define REG_SAMPLES 3
+
+enum { REG_OPERAND, REG_BASE, REG_INDEX, REG_ROLES };
+enum { VIEW_B, VIEW_H, VIEW_S, VIEW_D, VIEW_Q, VIEW_COUNT };
+
+// The general registers by their class in the procedure call standard
+// (AAPCS64); fp, lr, sp and zr have rows of their own.
+static const struct {
+    unsigned first, last;
+    const char *name;
+    const char *role;
+} reg_classes[] = {
+    {0, 7, "x0-x7", "arguments and results"},
+    {8, 8, "x8", "indirect result location"},
+    {9, 15, "x9-x15", "temporaries"},
+    {16, 17, "x16-x17", "veneer scratch"},
+    {18, 18, "x18", "platform register"},
+    {19, 28, "x19-x28", "callee-saved"},
+};
+#define REG_CLASSES (sizeof reg_classes / sizeof reg_classes[0])
+
+static const struct {
+    unsigned first, last;
+    const char *name;
+    const char *role;
+} vreg_classes[] = {
+    {0, 7, "v0-v7", "arguments and results"},
+    {8, 15, "v8-v15", "callee-saved (low 64 bits)"},
+    {16, 31, "v16-v31", "temporaries"},
+};
+#define VREG_CLASSES (sizeof vreg_classes / sizeof vreg_classes[0])
+
+struct armlint_registers {
+    uint64_t instructions;
+    uint64_t skipped;               // undecodable words
+    // General registers: x0-x30, then sp and zr.
+    uint64_t insns[REG_ROWS];       // instructions naming it, once each
+    uint64_t roles[REG_ROWS][REG_ROLES];
+    uint64_t wide[REG_ROWS][2];     // references as W, as X
+    uint64_t class_insns[REG_CLASSES];
+    uint64_t x18_sites[REG_SAMPLES];
+    // FP/SIMD registers, all views of one register together.
+    uint64_t vinsns[32];
+    uint64_t vviews[32][VIEW_COUNT];
+    uint64_t vclass_insns[VREG_CLASSES];
+    uint64_t vclass_views[VREG_CLASSES][VIEW_COUNT];
+    uint64_t fp_insns;              // instructions naming any of them
+    uint64_t z_refs, p_refs;        // SVE vector and predicate registers
+    // What the operands do not show.
+    uint64_t calls;                 // BL, BLR: write x30
+    uint64_t returns;               // RET through x30: read it
+    // Loads and stores of the callee-saved registers through sp:
+    // [0] integer x19-x28, [1] FP d8-d15; [][0] stores, [][1] loads.
+    // A pair naming two of them is one instruction and two registers.
+    uint64_t stack_insns[2][2];
+    uint64_t stack_regs[2][2];
+};
+
+armlint_registers *armlint_registers_create(void)
+{
+    return calloc(1, sizeof(armlint_registers));
+}
+
+void armlint_registers_destroy(armlint_registers *registers)
+{
+    free(registers);
+}
+
+uint64_t armlint_registers_instructions(const armlint_registers *registers)
+{
+    return registers != NULL ? registers->instructions : 0;
+}
+
+uint64_t armlint_registers_skipped(const armlint_registers *registers)
+{
+    return registers != NULL ? registers->skipped : 0;
+}
+
+uint64_t armlint_registers_named(const armlint_registers *registers,
+                                 unsigned reg)
+{
+    return registers != NULL && reg < REG_ROWS ? registers->insns[reg] : 0;
+}
+
+uint64_t armlint_registers_references(const armlint_registers *registers,
+                                      unsigned reg, unsigned role)
+{
+    return registers != NULL && reg < REG_ROWS && role < REG_ROLES
+        ? registers->roles[reg][role] : 0;
+}
+
+uint64_t armlint_registers_width(const armlint_registers *registers,
+                                 unsigned reg, bool x)
+{
+    return registers != NULL && reg < REG_ROWS
+        ? registers->wide[reg][x ? 1 : 0] : 0;
+}
+
+uint64_t armlint_registers_vector(const armlint_registers *registers,
+                                  unsigned reg)
+{
+    return registers != NULL && reg < 32 ? registers->vinsns[reg] : 0;
+}
+
+uint64_t armlint_registers_implicit(const armlint_registers *registers,
+                                    bool returns)
+{
+    if (registers == NULL) {
+        return 0;
+    }
+    return returns ? registers->returns : registers->calls;
+}
+
+uint64_t armlint_registers_stack(const armlint_registers *registers,
+                                 bool fp, bool loads)
+{
+    return registers != NULL
+        ? registers->stack_regs[fp ? 1 : 0][loads ? 1 : 0] : 0;
+}
+
+// The view a Capstone FP/SIMD register id names, or -1. The vector
+// spelling counts with Q: Capstone 6 reports it as the Q view.
+static int reg_vview(unsigned reg)
+{
+    if (reg >= ARM64_REG_B0 && reg <= ARM64_REG_B31) {
+        return VIEW_B;
+    }
+    if (reg >= ARM64_REG_H0 && reg <= ARM64_REG_H31) {
+        return VIEW_H;
+    }
+    if (reg >= ARM64_REG_S0 && reg <= ARM64_REG_S31) {
+        return VIEW_S;
+    }
+    if (reg >= ARM64_REG_D0 && reg <= ARM64_REG_D31) {
+        return VIEW_D;
+    }
+    return arm64_vreg_num(reg) >= 0 ? VIEW_Q : -1;
+}
+
+// Tally one register an operand names. gmask and vmask collect the
+// rows this instruction has named, so that it counts once in each.
+static void reg_tally(armlint_registers *r, unsigned reg, unsigned role,
+                      uint64_t *gmask, uint32_t *vmask)
+{
+    int row = arm64_gpr_num(reg);
+    bool x = !(reg >= ARM64_REG_W0 && reg <= ARM64_REG_W30);
+    if (row < 0) {
+        if (reg == ARM64_REG_SP || reg == ARM64_REG_WSP) {
+            row = REG_SP;
+            x = reg == ARM64_REG_SP;
+        } else if (reg == ARM64_REG_XZR || reg == ARM64_REG_WZR) {
+            row = REG_ZR;
+            x = reg == ARM64_REG_XZR;
+        }
+    }
+    if (row >= 0) {
+        r->roles[row][role]++;
+        r->wide[row][x ? 1 : 0]++;
+        *gmask |= (uint64_t)1 << row;
+        return;
+    }
+    int v = arm64_vreg_num(reg);
+    if (v >= 0) {
+        r->vviews[v][reg_vview(reg)]++;
+        *vmask |= (uint32_t)1 << v;
+        return;
+    }
+    if (reg >= ARM64_REG_Z0 && reg <= ARM64_REG_Z31) {
+        r->z_refs++;
+    } else if (reg >= ARM64_REG_P0 && reg <= ARM64_REG_P15) {
+        r->p_refs++;
+    }
+}
+
+// A load or store of a callee-saved register through sp, by raw
+// decode: the pair and single forms of the 64-bit integer registers
+// and of the D registers, at any addressing mode but the no-allocate
+// pair and the unprivileged single. Counts the instruction and the
+// callee-saved registers it moves.
+static void reg_tally_stack(armlint_registers *r, uint32_t op)
+{
+    if (((op >> 5) & 0x1Fu) != 31u) {
+        return;
+    }
+    unsigned rt = op & 0x1Fu;
+    unsigned rt2 = 32;
+    bool fp, load;
+    if ((op & 0xFE000000u) == 0xA8000000u
+            || (op & 0xFE000000u) == 0x6C000000u) {
+        // STP/LDP: X is opc 10 with V clear, D is opc 01 with V set.
+        if (((op >> 23) & 3u) == 0) {
+            return;
+        }
+        fp = (op & 0x04000000u) != 0;
+        load = (op & 0x00400000u) != 0;
+        rt2 = (op >> 10) & 0x1Fu;
+    } else if ((op & 0xFB000000u) == 0xF9000000u
+               || ((op & 0xFB200000u) == 0xF8000000u
+                   && ((op >> 10) & 3u) != 2u)) {
+        // STR/LDR of X or D: unsigned offset, or unscaled, pre- or
+        // post-indexed.
+        unsigned opc = (op >> 22) & 3u;
+        if (opc > 1) {
+            return;
+        }
+        fp = (op & 0x04000000u) != 0;
+        load = opc == 1;
+    } else {
+        return;
+    }
+    unsigned lo = fp ? 8 : 19;
+    unsigned hi = fp ? 15 : 28;
+    unsigned n = (rt >= lo && rt <= hi) + (rt2 >= lo && rt2 <= hi);
+    if (n != 0) {
+        r->stack_insns[fp][load]++;
+        r->stack_regs[fp][load] += n;
+    }
+}
+
+void armlint_registers_scan(armlint_registers *registers, csh handle,
+                            const uint8_t *inst, size_t len,
+                            uint64_t base_addr, unsigned features)
+{
+    if (registers == NULL || inst == NULL) {
+        return;
+    }
+    armlint_registers *r = registers;
+    cs_insn *insn = cs_malloc(handle);
+    if (insn == NULL) {
+        return;
+    }
+    const uint8_t *code = inst;
+    size_t size = len & ~(size_t)3;
+    uint64_t address = base_addr;
+    while (size >= 4) {
+        size_t pool = v8pool_skip_bytes(features, code, size);
+        if (pool != 0) {
+            code += pool;
+            size -= pool;
+            address += pool;
+            continue;
+        }
+        uint32_t op = buf_word_at(code, 0);
+        uint64_t insn_addr = address;
+        if (!cs_disasm_iter(handle, &code, &size, &address, insn)) {
+            code += 4;
+            size -= 4;
+            address += 4;
+            r->skipped++;
+            continue;
+        }
+        r->instructions++;
+        uint64_t gmask = 0;
+        uint32_t vmask = 0;
+        if (insn->detail != NULL) {
+            const cs_arm64 *a = &insn->detail->arm64;
+            for (int i = 0; i < a->op_count; i++) {
+                const cs_arm64_op *o = &a->operands[i];
+                if (o->type == ARM64_OP_REG) {
+                    reg_tally(r, o->reg, REG_OPERAND, &gmask, &vmask);
+                } else if (o->type == ARM64_OP_MEM) {
+                    if (o->mem.base != ARM64_REG_INVALID) {
+                        reg_tally(r, o->mem.base, REG_BASE, &gmask, &vmask);
+                    }
+                    if (o->mem.index != ARM64_REG_INVALID) {
+                        reg_tally(r, o->mem.index, REG_INDEX, &gmask,
+                                  &vmask);
+                    }
+                }
+            }
+        }
+        for (unsigned row = 0; row < REG_ROWS; row++) {
+            if ((gmask >> row) & 1u) {
+                r->insns[row]++;
+            }
+        }
+        for (size_t c = 0; c < REG_CLASSES; c++) {
+            uint64_t bits = (((uint64_t)2 << reg_classes[c].last) - 1)
+                & ~(((uint64_t)1 << reg_classes[c].first) - 1);
+            if ((gmask & bits) != 0) {
+                r->class_insns[c]++;
+            }
+        }
+        if (((gmask >> 18) & 1u) != 0 && r->insns[18] <= REG_SAMPLES) {
+            r->x18_sites[r->insns[18] - 1] = insn_addr;
+        }
+        if (vmask != 0) {
+            r->fp_insns++;
+            for (unsigned v = 0; v < 32; v++) {
+                if ((vmask >> v) & 1u) {
+                    r->vinsns[v]++;
+                }
+            }
+            for (size_t c = 0; c < VREG_CLASSES; c++) {
+                uint32_t bits = (uint32_t)((((uint64_t)2
+                                             << vreg_classes[c].last) - 1)
+                    & ~(((uint64_t)1 << vreg_classes[c].first) - 1));
+                if ((vmask & bits) != 0) {
+                    r->vclass_insns[c]++;
+                }
+            }
+        }
+        // BL; BLR and its authenticating forms.
+        if ((op & 0xFC000000u) == 0x94000000u
+                || (op & 0xFFFFFC1Fu) == 0xD63F0000u
+                || (op & 0xFFFFF81Fu) == 0xD63F081Fu
+                || (op & 0xFFFFF800u) == 0xD73F0800u) {
+            r->calls++;
+        }
+        // RET through x30; RETAA and RETAB.
+        if (op == 0xD65F03C0u || op == 0xD65F0BFFu || op == 0xD65F0FFFu) {
+            r->returns++;
+        }
+        reg_tally_stack(r, op);
+    }
+    cs_free(insn, 1);
+    for (size_t c = 0; c < VREG_CLASSES; c++) {
+        for (unsigned w = 0; w < VIEW_COUNT; w++) {
+            uint64_t n = 0;
+            for (unsigned v = vreg_classes[c].first;
+                    v <= vreg_classes[c].last; v++) {
+                n += r->vviews[v][w];
+            }
+            r->vclass_views[c][w] = n;
+        }
+    }
+}
+
+static double reg_share(uint64_t n, uint64_t of)
+{
+    return of != 0 ? 100.0 * (double)n / (double)of : 0.0;
+}
+
+void armlint_registers_print(const armlint_registers *registers,
+                             bool verbose)
+{
+    if (registers == NULL) {
+        return;
+    }
+    const armlint_registers *r = registers;
+    printf("register census: %" PRIu64 " instructions, %" PRIu64
+        " undecodable words skipped\n", r->instructions, r->skipped);
+    printf("  general-purpose registers: instructions naming each, and "
+        "its references by role and by width\n");
+    printf("    %-9s %9s  %5s  %9s %9s %9s  %9s %9s\n", "reg", "insns",
+        "share", "operand", "base", "index", "w", "x");
+    for (unsigned row = 0; row < REG_ROWS; row++) {
+        char name[12];
+        if (row == 29) {
+            snprintf(name, sizeof name, "x29 (fp)");
+        } else if (row == 30) {
+            snprintf(name, sizeof name, "x30 (lr)");
+        } else if (row == REG_SP) {
+            snprintf(name, sizeof name, "sp");
+        } else if (row == REG_ZR) {
+            snprintf(name, sizeof name, "zr");
+        } else {
+            snprintf(name, sizeof name, "x%u", row);
+        }
+        printf("    %-9s %9" PRIu64 "  %4.1f%%  %9" PRIu64 " %9" PRIu64
+            " %9" PRIu64 "  %9" PRIu64 " %9" PRIu64 "\n", name,
+            r->insns[row], reg_share(r->insns[row], r->instructions),
+            r->roles[row][REG_OPERAND], r->roles[row][REG_BASE],
+            r->roles[row][REG_INDEX], r->wide[row][0], r->wide[row][1]);
+    }
+    printf("  by class in the procedure call standard: instructions "
+        "naming at least one\n");
+    for (size_t c = 0; c < REG_CLASSES; c++) {
+        printf("    %-9s %9" PRIu64 "  %4.1f%%  %s\n", reg_classes[c].name,
+            r->class_insns[c],
+            reg_share(r->class_insns[c], r->instructions),
+            reg_classes[c].role);
+    }
+    if (verbose && r->insns[18] != 0) {
+        size_t shown = r->insns[18] < REG_SAMPLES ? (size_t)r->insns[18]
+                                                  : REG_SAMPLES;
+        printf("    x18 first named at");
+        for (size_t i = 0; i < shown; i++) {
+            printf("%s 0x%" PRIx64, i == 0 ? "" : ",", r->x18_sites[i]);
+        }
+        printf("\n");
+    }
+    printf("  implicit x30: %" PRIu64 " calls write it and %" PRIu64
+        " returns read it without showing it\n", r->calls, r->returns);
+    uint64_t gsave = r->stack_insns[0][0] + r->stack_insns[0][1];
+    printf("  x19-x28 through sp: %" PRIu64 " stored by %" PRIu64
+        " instructions and %" PRIu64 " loaded by %" PRIu64
+        " (%.1f%% of instructions)\n", r->stack_regs[0][0],
+        r->stack_insns[0][0], r->stack_regs[0][1], r->stack_insns[0][1],
+        reg_share(gsave, r->instructions));
+
+    uint64_t vrefs = 0;
+    for (unsigned v = 0; v < 32; v++) {
+        for (unsigned w = 0; w < VIEW_COUNT; w++) {
+            vrefs += r->vviews[v][w];
+        }
+    }
+    printf("  FP/SIMD registers: %" PRIu64 " references in %" PRIu64
+        " instructions (%.1f%%)\n", vrefs, r->fp_insns,
+        reg_share(r->fp_insns, r->instructions));
+    if (vrefs != 0) {
+        printf("    %-9s %9s  %5s  %9s %9s %9s %9s %9s\n", "reg", "insns",
+            "share", "b", "h", "s", "d", "q/v");
+        if (verbose) {
+            for (unsigned v = 0; v < 32; v++) {
+                if (r->vinsns[v] == 0) {
+                    continue;
+                }
+                char name[8];
+                snprintf(name, sizeof name, "v%u", v);
+                printf("    %-9s %9" PRIu64 "  %4.1f%%  %9" PRIu64
+                    " %9" PRIu64 " %9" PRIu64 " %9" PRIu64 " %9" PRIu64
+                    "\n", name, r->vinsns[v],
+                    reg_share(r->vinsns[v], r->instructions),
+                    r->vviews[v][VIEW_B], r->vviews[v][VIEW_H],
+                    r->vviews[v][VIEW_S], r->vviews[v][VIEW_D],
+                    r->vviews[v][VIEW_Q]);
+            }
+        }
+        for (size_t c = 0; c < VREG_CLASSES; c++) {
+            printf("    %-9s %9" PRIu64 "  %4.1f%%  %9" PRIu64 " %9" PRIu64
+                " %9" PRIu64 " %9" PRIu64 " %9" PRIu64 "  %s\n",
+                vreg_classes[c].name, r->vclass_insns[c],
+                reg_share(r->vclass_insns[c], r->instructions),
+                r->vclass_views[c][VIEW_B], r->vclass_views[c][VIEW_H],
+                r->vclass_views[c][VIEW_S], r->vclass_views[c][VIEW_D],
+                r->vclass_views[c][VIEW_Q], vreg_classes[c].role);
+        }
+        printf("  d8-d15 through sp: %" PRIu64 " stored by %" PRIu64
+            " instructions and %" PRIu64 " loaded by %" PRIu64 "\n",
+            r->stack_regs[1][0], r->stack_insns[1][0], r->stack_regs[1][1],
+            r->stack_insns[1][1]);
+    }
+    if (r->z_refs != 0 || r->p_refs != 0) {
+        printf("  SVE registers: %" PRIu64 " references to z0-z31 and %"
+            PRIu64 " to p0-p15\n", r->z_refs, r->p_refs);
+    }
+    printf("\n");
+}

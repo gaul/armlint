@@ -27109,6 +27109,96 @@ static void test_constants(void)
     armlint_constants_destroy(NULL);
 }
 
+static void test_registers(void)
+{
+    static const uint32_t words[] = {
+        0xA9BF7BFDu,    // stp x29, x30, [sp, #-16]!
+        0xA9BF53F3u,    // stp x19, x20, [sp, #-16]!
+        0x8B010000u,    // add x0, x0, x1
+        0xB8617802u,    // ldr w2, [x0, x1, lsl #2]
+        0x94000000u,    // bl .
+        0x1E604020u,    // fmov d0, d1
+        0x4EA11C20u,    // mov v0.16b, v1.16b
+        0x6D0127E8u,    // stp d8, d9, [sp, #16]
+        0xF9400BF3u,    // ldr x19, [sp, #16]
+        0xAA1203E0u,    // mov x0, x18
+        0xA8C153F3u,    // ldp x19, x20, [sp], #16
+        0xA8C17BFDu,    // ldp x29, x30, [sp], #16
+        0xD65F03C0u,    // ret
+        0xFFFFFFFFu,    // unallocated
+    };
+    uint8_t code[sizeof(words)];
+    for (size_t i = 0; i < sizeof(words) / 4; i++) {
+        write_le32(code + 4 * i, words[i]);
+    }
+    armlint_registers *r = armlint_registers_create();
+    assert(r != NULL);
+    armlint_registers_scan(r, g_handle, code, sizeof(code), 0x1000, 0);
+    assert(armlint_registers_instructions(r) == 13);
+    assert(armlint_registers_skipped(r) == 1);
+    // References count per operand, instructions once.
+    assert(armlint_registers_named(r, 0) == 3);
+    assert(armlint_registers_references(r, 0, ARMLINT_REG_OPERAND) == 3);
+    assert(armlint_registers_references(r, 0, ARMLINT_REG_BASE) == 1);
+    assert(armlint_registers_named(r, 1) == 2);
+    assert(armlint_registers_references(r, 1, ARMLINT_REG_OPERAND) == 1);
+    assert(armlint_registers_references(r, 1, ARMLINT_REG_INDEX) == 1);
+    assert(armlint_registers_width(r, 1, true) == 2);
+    assert(armlint_registers_width(r, 2, false) == 1);
+    assert(armlint_registers_width(r, 2, true) == 0);
+    assert(armlint_registers_named(r, 18) == 1);
+    assert(armlint_registers_named(r, 19) == 3);
+    assert(armlint_registers_named(r, 20) == 2);
+    // The alias hides the zero register, and ret its x30.
+    assert(armlint_registers_named(r, ARMLINT_REG_ZR) == 0);
+    assert(armlint_registers_named(r, 30) == 2);
+    assert(armlint_registers_implicit(r, false) == 1);
+    assert(armlint_registers_implicit(r, true) == 1);
+    assert(armlint_registers_named(r, ARMLINT_REG_SP) == 6);
+    assert(armlint_registers_references(r, ARMLINT_REG_SP,
+                                        ARMLINT_REG_BASE) == 6);
+    // The callee-saved registers through sp; x29 and x30 are not among
+    // them.
+    assert(armlint_registers_stack(r, false, false) == 2);
+    assert(armlint_registers_stack(r, false, true) == 3);
+    assert(armlint_registers_stack(r, true, false) == 2);
+    assert(armlint_registers_stack(r, true, true) == 0);
+    assert(armlint_registers_vector(r, 0) == 2);
+    assert(armlint_registers_vector(r, 1) == 2);
+    assert(armlint_registers_vector(r, 8) == 1);
+    armlint_registers_destroy(r);
+
+    // A V8 constant pool is stepped over, neither tallied nor skipped.
+    static const uint32_t pool[] = {
+        0x5800005Fu,    // ldr xzr, #8: a pool of two words
+        0x8B010000u,
+        0x8B010000u,
+        0xD65F03C0u,    // ret
+    };
+    for (size_t i = 0; i < sizeof(pool) / 4; i++) {
+        write_le32(code + 4 * i, pool[i]);
+    }
+    r = armlint_registers_create();
+    armlint_registers_scan(r, g_handle, code, sizeof(pool), 0x1000,
+                           ARMLINT_FEATURE_V8POOL);
+    assert(armlint_registers_instructions(r) == 1);
+    assert(armlint_registers_named(r, 0) == 0);
+    armlint_registers_destroy(r);
+
+    // NULL is accepted everywhere.
+    armlint_registers_scan(NULL, g_handle, code, 4, 0, 0);
+    assert(armlint_registers_instructions(NULL) == 0);
+    assert(armlint_registers_skipped(NULL) == 0);
+    assert(armlint_registers_named(NULL, 0) == 0);
+    assert(armlint_registers_references(NULL, 0, ARMLINT_REG_BASE) == 0);
+    assert(armlint_registers_width(NULL, 0, true) == 0);
+    assert(armlint_registers_vector(NULL, 0) == 0);
+    assert(armlint_registers_implicit(NULL, true) == 0);
+    assert(armlint_registers_stack(NULL, false, false) == 0);
+    armlint_registers_print(NULL, true);
+    armlint_registers_destroy(NULL);
+}
+
 static armlint_literals *literals_of(const uint8_t *code, size_t len,
                                      uint64_t base, unsigned features)
 {
@@ -27816,6 +27906,7 @@ int main(void)
     test_dedup();
     test_constants();
     test_literals();
+    test_registers();
     edit_coverage();
 
     cs_close(&g_handle);

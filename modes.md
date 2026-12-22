@@ -342,6 +342,119 @@ line read from the functions' words alone. Ubuntu 26.10's xfs.ko:
   address with `str x30, [x18], #8`. It prints only when one does,
   which outside a kernel or Android means never.
 
+## Register census (`-r`, `--registers`)
+
+`armlint -r` replaces the lint scan with a census of registers: which
+architectural registers the code names, in what role and at what
+width. It is x86lint's and riscvlint's `-r` with the axis AArch64 has.
+x86-64 and RISC-V's compressed forms charge bytes for a register's
+number; A64 names every general register with the same five bits, so
+no register costs more to encode than another. What a register costs
+here is set by the procedure call standard: a function that writes
+x19-x28 or the low halves of v8-v15 must save and restore them, x18
+belongs to the platform, and any veneer may overwrite x16 and x17. The
+census therefore groups the registers by their class in the standard
+and counts the loads and stores of the callee-saved ones through sp.
+It covers the bytes the lint scan would, and combines with `-i`.
+
+```console
+$ ./armlint -r /usr/bin/python3.13      # Debian 13, GCC
+register census: 806194 instructions, 0 undecodable words skipped
+  general-purpose registers: instructions naming each, and its references by role and by width
+    reg           insns  share    operand      base     index          w         x
+    x0           261510  32.4%     265489     31381      2200      67871    231199
+    x1           141692  17.6%     153680     12227      1407      37898    129416
+    ...
+    x18             428   0.1%        524         4         1        307       222
+    x19           86460  10.7%      56709     32163       523       3822     85573
+    ...
+    x29 (fp)      20220   2.5%      20220         0         0          0     20220
+    x30 (lr)      14334   1.8%      14354         0         0         84     14270
+    sp            97747  12.1%      14883     84063         0          0     98946
+    zr             6652   0.8%       7453         0         0       1589      5864
+  by class in the procedure call standard: instructions naming at least one
+    x0-x7        486617  60.4%  arguments and results
+    x8             4581   0.6%  indirect result location
+    x9-x15        11852   1.5%  temporaries
+    x16-x17        1824   0.2%  veneer scratch
+    x18             428   0.1%  platform register
+    x19-x28      268805  33.3%  callee-saved
+  implicit x30: 57907 calls write it and 8340 returns read it without showing it
+  x19-x28 through sp: 23307 stored by 13417 instructions and 59647 loaded by 33272 (5.8% of instructions)
+  FP/SIMD registers: 19844 references in 12669 instructions (1.6%)
+    reg           insns  share          b         h         s         d       q/v
+    v0-v7          3204   0.4%          0         0        41      3100       747  arguments and results
+    v8-v15         2482   0.3%          1         0        91      3114       149  callee-saved (low 64 bits)
+    v16-v31        8670   1.1%         21         0       337      3769      8474  temporaries
+  d8-d15 through sp: 430 stored by 280 instructions and 876 loaded by 550
+```
+
+References are counted per operand, so `add x0, x0, x1` names x0
+twice, and `insns` counts each instruction once. An `operand` is a
+register the disassembly shows, `base` and `index` are the address
+registers of a memory operand, and `w` and `x` say at which width each
+reference was made. The class rows count an instruction once for each
+class it names, so they sum to more than the total.
+
+The table is read from Capstone's operand model, because the question
+is what the disassembly names. An alias that hides the zero register
+does not name it: `cmp x0, x1` and `mov x0, x1` count nothing for
+`zr`. The one thing the model leaves out, the x30 that `bl` and `blr`
+write and `ret` reads without showing it, is counted on its own line
+by raw decode rather than folded into x30's row.
+
+**x19-x28 through sp** is the cost line. It counts the `str`, `ldr`,
+`stp` and `ldp` of a 64-bit callee-saved register whose base is sp,
+and the registers they move, with **d8-d15 through sp** the same for
+the FP registers. These are the prologue saves and epilogue restores,
+plus any spill of a value that lives in such a register. Loads
+outnumber stores because a function saves once and restores at every
+exit.
+
+`-v` adds a row for each FP/SIMD register and the first three
+addresses that name x18.
+
+Six binaries from Raspberry Pi OS (Debian 13), measured on a
+Raspberry Pi 5 on 2026-12-21:
+
+| Binary | Instructions | x0-x7 | x8 | x9-x15 | x19-x28 | x18 | x19-x28 through sp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| libxul.so | 29,248,815 | 28.0% | 26.4% | 19.5% | 28.7% | 69,223 | 4.5% |
+| libLLVM.so.19.1 | 13,666,274 | 28.8% | 26.1% | 22.3% | 30.3% | 28,820 | 4.3% |
+| python3.13 | 806,194 | 60.4% | 0.6% | 1.5% | 33.3% | 428 | 5.8% |
+| libcrypto.so.3 | 714,242 | 53.9% | 1.1% | 3.5% | 27.1% | 1,475 | 6.0% |
+| libc.so.6 | 300,916 | 57.5% | 1.2% | 3.2% | 29.9% | 643 | 5.1% |
+| libx264.so.164 | 279,193 | 66.9% | 2.7% | 10.5% | 29.1% | 1,737 | 2.7% |
+
+* **The compiler shows in the caller-saved rows.** libxul and libLLVM
+  are built with Clang, which takes its scratch registers from x8
+  upward: x8 is in 26% of their instructions and x9-x15 in about 20%.
+  The GCC-built binaries allocate from x0 and name x8-x15 in under 5%,
+  libx264's hand-written assembly aside.
+* **About three in ten instructions name a callee-saved register**
+  whichever compiler built the code, and 4.3% to 6.0% of all
+  instructions store or reload one through sp. libx264 is at 2.7%.
+* **Every binary names x18.** Linux leaves it to the compiler as an
+  ordinary temporary, so this is correct there; the same code could
+  not run where the platform reserves it (Darwin, Windows, Android's
+  shadow call stack).
+* **libcrypto names x16 and x17 in 3.4% of its instructions**, against
+  0.2% to 1.0% elsewhere: its hand-written assembly uses them as
+  temporaries.
+
+Limitations:
+
+* The census decodes every word of the range. Where the scan is not
+  restricted to function symbols (a stripped ELF, a Mach-O, a JIT
+  dump), data in the code section is tallied as whatever it decodes
+  to.
+* Under `-i` the ISA census also counts the words outside the function
+  symbols that a branch reaches; the register census does not.
+* Built against Capstone 6, a vector-arrangement operand is reported
+  as its Q view, so `q/v` holds both spellings under either version.
+* A store through sp of a callee-saved register is not proven to be a
+  prologue save.
+
 ## Audits (`-a`, `--enable`)
 
 `-a <audit>` (`--enable <audit>`) enables opt-in informational checks
