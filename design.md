@@ -240,6 +240,34 @@ promises. It also arms the audit's
 that rest on the standard: a return with the stack pointer moved, or
 with a saved callee-saved register not restored.
 
+## The report
+
+When the binary carries function boundaries to attribute against --
+a symbol table, or a stripped Mach-O's `LC_FUNCTION_STARTS` -- the
+summary adds a by-function table: the ten functions holding the most
+findings, the tail summed into a residue line, so a whole-binary
+count reads as "and here is where to start". A finding the
+boundaries place under no function -- code before a section's first
+symbol, or past the end of a sized ELF symbol -- lands in an
+`outside every function range` row rather than under the nearest
+neighbour, and a nameless function start is listed by its address.
+
+Under `-v` each finding's `<...>` names the same function:
+`<_addhistnode+0x58>` when the symbol table carries a name (Mach-O
+`nlist`, or the ELF `.symtab` with a `.dynsym` fallback), or the
+function's start address when only its boundaries are recorded. A
+binary carrying neither -- Go's linker, for one, emits its runtime
+symtab instead of either structure -- prints the finding unannotated,
+as does a finding past the end of an ELF symbol whose recorded size
+stops short of it: a stripped `libxul.so` keeps only its exports, and
+the last one before 40 MB of unnamed code must not claim all of it.
+
+When the scan stepped over bytes without linting them -- words this
+Capstone build cannot decode, V8 constant pools under `-m v8`,
+relocated words, or the bytes outside the function symbols' ranges --
+a line before the total says how many, so that partial coverage of a
+data-laden section is not mistaken for a clean sweep.
+
 ## JSON output (`--json`)
 
 The README shows the document's outline; this is what its fields mean.

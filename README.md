@@ -244,7 +244,16 @@ just-emitted machine code with `check_instructions`; its return value is
 the number of opportunities found, which a test can assert is zero:
 
 ```c
+#include <stdio.h>
 #include "armlint.h"   // also includes <capstone/capstone.h>
+
+static void print(void *ctx, const armlint_finding *f, uint64_t vaddr,
+                  const uint8_t *bytes)
+{
+    (void)ctx;
+    (void)bytes;   // the finding's encoding, f->insn_count * 4 bytes
+    printf("%#llx: %s %s\n", (unsigned long long)vaddr, f->name, f->detail);
+}
 
 // code/code_len: the AArch64 bytes to check (e.g. a function the
 // compiler just emitted); base_addr is the address they load at.
@@ -257,76 +266,48 @@ int lint(const uint8_t *code, size_t code_len, uint64_t base_addr)
     }
     cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
 
-    armlint_summary *summary = armlint_summary_create();
     int findings = check_instructions(
-        handle, code, code_len, base_addr, /*verbose=*/true, summary,
+        handle, code, code_len, base_addr, /*verbose=*/false,
+        /*summary=*/NULL,  // or an armlint_summary, for a by-type tally
         /*features=*/0,    // or ARMLINT_FEATURE_CSSC etc.
         /*symbols=*/NULL, /*nsymbols=*/0,    // see armlint_symbol
-        /*on_finding=*/NULL, /*ctx=*/NULL);  // see armlint_finding_fn
-    armlint_summary_print(summary);   // optional by-type tally
+        print, /*ctx=*/NULL);
 
-    armlint_summary_destroy(summary);
     cs_close(&handle);
     return findings;
 }
 ```
 
-The `summary` is optional -- pass `NULL` to skip the by-type tally --
-and `verbose` controls whether each opportunity is printed as it is
-found. `armlint_summary_skipped` reports how many bytes the scan
-stepped over without linting (words this Capstone build cannot
-decode, and V8 constant pools under `-m v8`), so incomplete coverage
-of a data-laden section is not mistaken for a clean scan.
+The callback is optional -- pass `NULL` to only count -- and is called
+once per opportunity with the finding (its name, the rewrite in
+`detail` and as `edits`, the instructions it spans in `lines`), the
+absolute address of its first instruction and that instruction's
+bytes. That is the form needed to join findings against anything else
+keyed by address, such as an execution profile. An `armlint_summary`
+tallies the findings by type across runs, and
+`armlint_summary_skipped` reports the bytes the scan stepped over
+without linting, so partial coverage of a data-laden section is not
+mistaken for a clean scan. `armlint.h` documents each.
 
-The optional `on_finding` callback is called once per opportunity,
-with `ctx` as its first argument, the finding itself (its name, the
-rewrite in `detail`, the same rewrite as `edits` -- which words of the
-window become which instruction and which are deleted, for a consumer
-that applies it -- and the instructions it spans in `lines`), the
-absolute address of its first instruction (`base_addr` plus the
-finding's offset), and a pointer to that instruction's bytes inside
-the scanned buffer -- `insn_count * 4` of them, the window the
-finding names. Where the summary answers "how many of each kind", the
-callback answers "which instructions, at what address" -- the form
-needed to join findings against anything else keyed by address, such
-as an execution profile that weights each opportunity by how often
-the code it names actually runs. It is independent of both `summary`
-and `verbose`, so a consumer wanting only the per-finding stream
-passes `NULL` for the summary and `false` for verbose.
-`armlint_symbol_lookup` gives such a consumer the containing function
-as data, by the rules the `-v` annotation prints it. The driver's
-`--json` mode is built on both.
-
-armlint can also read arbitrary AArch64 binaries (ELF, thin
-Mach-O, or universal/fat Mach-O) directly:
+The `armlint` command reads AArch64 binaries (ELF, thin Mach-O, or
+universal/fat Mach-O) directly:
 
 ```sh
-./armlint /path/to/aarch64/binary
-./armlint /bin/ls
-./armlint -m cssc /bin/ls   # also suggest CSSC instructions
-./armlint -m v8 jit.elf     # a V8 JIT dump from tools/v8dump2elf.py
-                            # or a perf jitdump from tools/perfjit2elf.py
-./armlint -s all /bin/bash  # every ARM64 slice of a universal binary
-./armlint -A libfoo.so      # every byte, not only the function symbols' ranges
-./armlint -f _main /bin/foo # lint just the one function
-./armlint -b libfoo.so      # also verify the BTI landing pads (ELF)
-./armlint -d /bin/ls        # also report functions that copy one another
-./armlint -c /bin/ls        # also report the constants MOVZ/MOVK chains build
-./armlint -l jit.elf        # also report the literal pools and their loads
-./armlint -a imm /bin/ls    # also audit the constants that miss an immediate
-./armlint -a const jit.elf  # also audit the constants materialized needlessly
-./armlint -a correctness jit.elf  # also report code that looks wrong
-./armlint -a fusion /bin/ls # also audit compares split from their consumer
-./armlint --json /bin/ls    # the findings as a JSON document keyed by address
+./armlint /bin/ls                 # the lint scan
+./armlint -v -f main /bin/foo     # each finding, in one function
+./armlint -m cssc /bin/ls         # also suggest CSSC instructions
+./armlint -m v8 -l jit.elf        # a V8 JIT dump from tools/perfjit2elf.py,
+                                  # with its literal pools
 ```
 
 Every option has a long name and a one-letter alias, and `armlint
 --help` prints the table. The letters shared with x86lint (`-v`, `-A`,
 `-f`, `-i`, `-c`, `-m`, `-a` and `--json`) mean the same thing in both
 tools, and so do their long names. A value follows its option as the
-next argument or joined with `=` (`--function=_main`).
+next argument or joined with `=` (`--function=_main`), and options are
+read wherever they stand among the files.
 
-| option | effect |
+| Option | Effect |
 | --- | --- |
 | `-v`, `--verbose` | print each finding with its one-line summary |
 | `-A`, `--all-bytes` | scan every byte, not only the sized functions |
@@ -363,78 +344,55 @@ call and return, which lets a temporary's death be proved there.
 [Target and input assertions](design.md#target-and-input-assertions--m)
 describes each.
 
-Pass `-a pac`, `-a imm`, `-a const` or `-a correctness` (`--enable`)
-for the audits, whose findings are review items rather than missed
-folds; they are
-among the modes in the table under
+Pass `-a pac`, `-a imm`, `-a const`, `-a correctness` or `-a fusion`
+(`--enable`) for the audits, whose findings are review items rather
+than missed folds; they are among the modes in the table under
 [Implemented analyses](#implemented-analyses).
 
-By default armlint prints only a summary: the opportunities grouped by
-type and sorted by prevalence, so it is clear which to look at first,
-followed by a total and the number of instructions scanned. A large
-binary can have hundreds of thousands of opportunities, so the
-per-opportunity detail is suppressed unless requested:
+By default armlint prints a summary: the opportunities by type, most
+frequent first, then the ten functions holding the most, then a total
+and the instruction count:
 
 ```console
-$ ./armlint /bin/ls
+$ ./armlint /bin/ls      # Debian 13's coreutils
 Optimization opportunities by type:
-      38  ADD + LDR foldable to immediate-offset LDR
-       2  AUTIASP/AUTIBSP + RET foldable to RETAA/RETAB (PAuth)
-       2  CBZ/CBNZ of a live single-bit test foldable to TBZ/TBNZ
-
-42 optimization opportunities in 4153 instructions
-```
-
-When the binary carries function boundaries to attribute against --
-a symbol table, or a stripped Mach-O's `LC_FUNCTION_STARTS` -- the
-summary adds a by-function companion table: the ten functions
-holding the most findings, the tail summed into a residue line, so
-a whole-binary count reads as "and here is where to start". A
-finding the boundaries place under no function -- code before a
-section's first symbol, or past the end of a sized ELF symbol --
-lands in an honest `outside every function range` row rather than
-the nearest neighbour, and a nameless function start is listed by
-its address:
-
-```console
-$ ./armlint gofmt      # a Go linux/arm64 build
-...
-Optimization opportunities by function:
-      53  time.Time.appendFormat
-      51  internal/diff.Diff
-      49  runtime/pprof.(*profileBuilder).pbMapping
+      43  ADD + LDR foldable to immediate-offset LDR
+      36  ADD/SUB immediate chain foldable to one
+      25  ADD foldable into every access it feeds
+      20  MOV of one-instruction constant foldable to MOV #imm
+      10  redundant zero-extension after zeroing op
       ...
-    5481  in 1533 more functions
+
+Optimization opportunities by function:
+      23  0x4920
+      18  0xc670
+      16  0x1a2c0
+      ...
+      91  in 71 more functions
+
+198 optimization opportunities in 23986 instructions
 ```
 
-When the scan stepped over bytes without linting them -- words this
-Capstone build cannot decode, V8 constant pools under `-m v8`, or
-the bytes outside the function symbols' ranges -- a line before the
-total says how many, so that partial coverage of a data-laden
-section is not mistaken for a clean sweep.
+When the scan stepped over bytes without linting them, a line before
+the total says how many.
 
-Pass `-v` to also print each opportunity -- its one-line summary plus
-the offending instructions, as shown below -- ahead of the summary:
+Pass `-v` to also print each opportunity -- its rewrite and the
+instructions it covers -- ahead of the summary:
 
 ```console
 $ ./armlint -v /bin/ls
-ADD + LDR foldable to immediate-offset LDR at offset: 0x60 <0x10000071c+0x44>: -> ldr w8, [x8, #0x2c] (2 instructions)
-  add x8, x8, #0x2c
-  ldr w8, [x8]
+...
+ADD foldable into every access it feeds at offset: 0x7f0 <0x4920+0x350>: -> rebase the access on x27, deleting the add (3 instructions)
+  add x0, x27, #0x3c0
+  sturb w1, [x0, #-0xb0]  -> [x27, #0x310]
 ...
 ```
 
-The `<...>` names the containing function so findings can be triaged
-per function: `<_addhistnode+0x58>` when the symbol table carries a
-name (Mach-O `nlist`, or the ELF `.symtab` with a `.dynsym`
-fallback), or
-the function's start address as above when a stripped binary's
-`LC_FUNCTION_STARTS` still records its boundaries. A binary carrying
-neither -- Go's linker, for one, emits its runtime symtab instead of
-either structure -- prints the historic unannotated form, as does a
-finding past the end of an ELF symbol whose recorded size stops short
-of it: a stripped `libxul.so` keeps only its exports, and the last one
-before 40 MB of unnamed code must not claim all of it.
+The `<...>` names the containing function, by its start address where
+the binary kept no name for it, so findings can be triaged per
+function. [The report](design.md#the-report) says where the function
+boundaries come from and what happens to a finding outside all of
+them.
 
 Pass `--json` to replace the human report with the findings as a JSON
 document, one object per line inside a `findings` array:
@@ -443,12 +401,13 @@ document, one object per line inside a `findings` array:
 $ ./armlint --json /bin/ls
 {"file": "/bin/ls",
   "findings": [
-    {"vaddr": 4294969184, "check": "ADD + LDR foldable to immediate-offset LDR", "detail": "-> ldr w8, [x8, #0x2c]", "section": "__TEXT,__text", "slice": "arm64e", "function_start": 4294969116, "function_offset": 68, "length": 8, "bytes": "08b10091080140b9", "text": ["add x8, x8, #0x2c", "ldr w8, [x8]"]},
+    ...
+    {"vaddr": 19568, "check": "ADD foldable into every access it feeds", "detail": "-> rebase the access on x27, deleting the add", "section": ".text", "function_start": 18720, "function_offset": 848, "length": 12, "bytes": "60030f912100805201001538", "text": ["add x0, x27, #0x3c0", "sturb w1, [x0, #-0xb0]  -> [x27, #0x310]"]},
     ...
   ],
-  "instructions": 3846,
+  "instructions": 23986,
   "skipped": 0,
-  "opportunities": 55
+  "opportunities": 198
 }
 ```
 
@@ -457,12 +416,19 @@ an execution profile; `--json` cannot be combined with the other
 report modes. [JSON output](design.md#json-output---json) describes
 the fields.
 
+Several files may be named. Each gets the report it would get alone,
+headed `==> FILE <==`, and a lint run closes with the findings of all
+of them by type, which is the question a corpus survey asks. Under
+`--json` the documents are the elements of one array, and a file that
+could not be read leaves no element.
+
 The exit status follows the grep convention -- 0 for a clean scan, 1
 when any opportunity is found, 2 on a tool failure (a bad invocation,
 an unreadable or malformed file) -- so armlint can gate a compiler
-test suite and CI can tell a dirty scan from a broken run. `-b`
-findings set the exit status like any other; the `-i` census, `-d`,
-`-c` and `-l` reports are informational and never set it.
+test suite and CI can tell a dirty scan from a broken run. With
+several files it is the worst any file earned. `-b` findings set the
+exit status like any other; the `-i` census, `-d`, `-c` and `-l`
+reports are informational and never set it.
 
 ## Design
 
@@ -479,6 +445,8 @@ check errs toward false negatives.
   reported only when the consumer overwrites it or a bounded forward
   scan proves it dead; every uncertainty resolves toward live.
 * A finding is withdrawn when a branch lands inside its window.
+* A rewrite that needs an instruction-set extension is reported only
+  under the `-m` that says the target has it.
 * Findings are opportunities, not guaranteed speedups: each check's
   notes say what its rewrite saves.
 * `make rwfuzz-test` runs every finding's rewrite against the original
@@ -500,7 +468,7 @@ describes each.
 | `defuse` | profiles block-local def-to-use distances and multi-instruction redundancies |
 | `shapescan.py`, `addpairscan.py` | size a named candidate check with its real operand and range conditions |
 | `rwfuzz` | runs each finding's rewrite natively against the original (`make rwfuzz-test`) |
-| `tblgen_audit.py` | checks the flag and register model against LLVM's instruction definitions |
+| `tblgen_probe`, `tblgen_audit.py` | check the flag and register model against LLVM's instruction definitions |
 | `v8dump2elf.py`, `smdump2elf.py`, `jscdump2elf.py`, `perfjit2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
 | `weigh_findings.py` | weights findings by a `perf` profile |
 
