@@ -27168,6 +27168,183 @@ static void test_constants(void)
     armlint_constants_destroy(NULL);
 }
 
+static size_t extend_kind_at(const armlint_extend *x, unsigned kind,
+                             uint64_t def_addr)
+{
+    size_t n, hits = 0;
+    const armlint_extend_finding *f = armlint_extend_findings(x, &n);
+    for (size_t i = 0; i < n; i++) {
+        if (f[i].kind == kind && f[i].def_addr == def_addr) {
+            hits++;
+        }
+    }
+    return hits;
+}
+
+static void test_extend(void)
+{
+    static const uint32_t words[] = {
+        // A 64-bit truncation, bounded at 32 bits, indexing at 64.
+        0x9E780001u,    // 0x00  fcvtzs x1, d0
+        0x6B02003Fu,    // 0x04  cmp w1, w2
+        0x54000042u,    // 0x08  b.hs 0x10
+        0xB8617800u,    // 0x0c  ldr w0, [x0, x1, lsl #2]
+        0xD65F03C0u,    // 0x10  ret
+        // The 32-bit truncation is clean.
+        0x1E780001u,    // 0x14  fcvtzs w1, d0
+        0x6B02003Fu,    // 0x18  cmp w1, w2
+        0x54000042u,    // 0x1c  b.hs 0x24
+        0xB8617800u,    // 0x20  ldr w0, [x0, x1, lsl #2]
+        0xD65F03C0u,    // 0x24  ret
+        // So is an index the address extends itself.
+        0x9E780001u,    // 0x28  fcvtzs x1, d0
+        0x6B02003Fu,    // 0x2c  cmp w1, w2
+        0x54000042u,    // 0x30  b.hs 0x38
+        0xB8615800u,    // 0x34  ldr w0, [x0, w1, uxtw #2]
+        0xD65F03C0u,    // 0x38  ret
+        // Through a frame slot and a call, into an ADD-formed address.
+        0xF9400061u,    // 0x3c  ldr x1, [x3]
+        0xF90007E1u,    // 0x40  str x1, [sp, #8]
+        0x94000000u,    // 0x44  bl .
+        0xF94007E5u,    // 0x48  ldr x5, [sp, #8]
+        0x6B0200BFu,    // 0x4c  cmp w5, w2
+        0x54000062u,    // 0x50  b.hs 0x5c
+        0x8B050C06u,    // 0x54  add x6, x0, x5, lsl #3
+        0xF94008C0u,    // 0x58  ldr x0, [x6, #16]
+        0xD65F03C0u,    // 0x5c  ret
+        // The phi of a zero-extended value and a 64-bit truncation.
+        0xB4000069u,    // 0x60  cbz x9, 0x6c
+        0x2A0403E1u,    // 0x64  mov w1, w4
+        0x14000002u,    // 0x68  b 0x70
+        0x9E780001u,    // 0x6c  fcvtzs x1, d0
+        0x6B02003Fu,    // 0x70  cmp w1, w2
+        0x54000042u,    // 0x74  b.hs 0x7c
+        0x38616800u,    // 0x78  ldrb w0, [x0, x1]
+        0xD65F03C0u,    // 0x7c  ret
+        // One reader sign-extends, the other does not.
+        0x51000421u,    // 0x80  sub w1, w1, #1
+        0xB861D802u,    // 0x84  ldr w2, [x0, w1, sxtw #2]
+        0xB8617803u,    // 0x88  ldr w3, [x0, x1, lsl #2]
+        0x0B030040u,    // 0x8c  add w0, w2, w3
+        0xD65F03C0u,    // 0x90  ret
+        // A 64-bit compare saw the whole value: an index, not checked.
+        0x9E780001u,    // 0x94  fcvtzs x1, d0
+        0xEB07003Fu,    // 0x98  cmp x1, x7
+        0x54000082u,    // 0x9c  b.hs 0xac
+        0x6B02003Fu,    // 0xa0  cmp w1, w2
+        0x54000042u,    // 0xa4  b.hs 0xac
+        0xB8617800u,    // 0xa8  ldr w0, [x0, x1, lsl #2]
+        0xD65F03C0u,    // 0xac  ret
+        // Through a push, a call and a pop into another register.
+        0x9E780001u,    // 0xb0  fcvtzs x1, d0
+        0xA9BF0BE1u,    // 0xb4  stp x1, x2, [sp, #-16]!
+        0x94000000u,    // 0xb8  bl .
+        0xA8C10BE4u,    // 0xbc  ldp x4, x2, [sp], #16
+        0x6B02009Fu,    // 0xc0  cmp w4, w2
+        0x54000042u,    // 0xc4  b.hs 0xcc
+        0xB8647800u,    // 0xc8  ldr w0, [x0, x4, lsl #2]
+        0xD65F03C0u,    // 0xcc  ret
+        0xFFFFFFFFu,    // 0xd0  unallocated
+    };
+    static const armlint_symbol symbols[] = {
+        {0x1000, "checked", 0x14}, {0x1014, "narrow", 0x14},
+        {0x1028, "extended", 0x14}, {0x103C, "spilled", 0x24},
+        {0x1060, "phi", 0x20}, {0x1080, "signed", 0x14},
+        {0x1094, "bounded", 0x1C}, {0x10B0, "pushed", 0x20},
+    };
+    uint8_t code[sizeof(words)];
+    for (size_t i = 0; i < sizeof(words) / 4; i++) {
+        write_le32(code + 4 * i, words[i]);
+    }
+    armlint_extend *x = armlint_extend_create();
+    assert(x != NULL);
+    armlint_extend_scan(x, g_handle, code, sizeof(code), 0x1000, 0,
+                        symbols, sizeof(symbols) / sizeof(symbols[0]));
+    // The sized symbols leave the unallocated word outside every
+    // function.
+    assert(armlint_extend_instructions(x) == 52);
+    assert(armlint_extend_skipped(x) == 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_CHECKED) == 4);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_INDEX) == 1);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_BASE) == 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_ARITH) == 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_SIGNED) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_CHECKED, 0x1000) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_CHECKED, 0x103C) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_CHECKED, 0x106C) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_CHECKED, 0x10B0) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_INDEX, 0x1094) == 1);
+    assert(extend_kind_at(x, ARMLINT_EXTEND_SIGNED, 0x1080) == 1);
+    size_t n;
+    const armlint_extend_finding *f = armlint_extend_findings(x, &n);
+    assert(n == 6);
+    // The first finding: its three sites, and the function by a copy
+    // of its name.
+    assert(f[0].kind == ARMLINT_EXTEND_CHECKED);
+    assert(strcmp(f[0].def_name, "fcvtzs") == 0);
+    assert(f[0].narrow_addr == 0x1004 && f[0].wide_addr == 0x100C);
+    assert(f[0].func != symbols[0].name);
+    assert(strcmp(f[0].func, "checked") == 0 && f[0].func_off == 0);
+    // The spilled value's address is the ADD that formed it, and the
+    // phi's definition is 12 bytes into its function.
+    assert(f[1].wide_addr == 0x1054 && strcmp(f[1].wide_name, "add") == 0);
+    assert(strcmp(f[2].func, "phi") == 0 && f[2].func_off == 0xC);
+    armlint_extend_destroy(x);
+
+    // Without symbols the range is one graph, and the unallocated
+    // word is skipped.
+    x = armlint_extend_create();
+    armlint_extend_scan(x, g_handle, code, sizeof(code), 0x1000, 0, NULL, 0);
+    assert(armlint_extend_instructions(x) == 52);
+    assert(armlint_extend_skipped(x) == 1);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_CHECKED) == 4);
+    armlint_extend_destroy(x);
+
+    // A JIT's callee pops the arguments pushed for it, so under a JIT
+    // dump's features the pushed value is lost at the call, not found
+    // at the wrong depth; and V8's decompression of a pointer through
+    // x28 is an extension, not a definition.
+    static const uint32_t jit[] = {
+        0x9E780001u,    // fcvtzs x1, d0
+        0xA9BF0BE1u,    // stp x1, x2, [sp, #-16]!
+        0x94000000u,    // bl .
+        0xA8C10BE4u,    // ldp x4, x2, [sp], #16
+        0x6B02009Fu,    // cmp w4, w2
+        0x54000042u,    // b.hs +8
+        0xB8647800u,    // ldr w0, [x0, x4, lsl #2]
+        0xD65F03C0u,    // ret
+        0xB8407025u,    // ldur w5, [x1, #7]
+        0xAA050385u,    // orr x5, x28, x5
+        0x710004BFu,    // cmp w5, #1
+        0x54000040u,    // b.eq +8
+        0xB85FF0A0u,    // ldur w0, [x5, #-1]
+        0xD65F03C0u,    // ret
+    };
+    for (size_t i = 0; i < sizeof(jit) / 4; i++) {
+        write_le32(code + 4 * i, jit[i]);
+    }
+    x = armlint_extend_create();
+    armlint_extend_scan(x, g_handle, code, sizeof(jit), 0x1000,
+                        ARMLINT_FEATURE_V8, NULL, 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_CHECKED) == 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_BASE) == 0);
+    armlint_extend_destroy(x);
+    x = armlint_extend_create();
+    armlint_extend_scan(x, g_handle, code, sizeof(jit), 0x1000, 0, NULL, 0);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_CHECKED) == 1);
+    assert(armlint_extend_count(x, ARMLINT_EXTEND_BASE) == 1);
+    armlint_extend_destroy(x);
+
+    // NULL is accepted everywhere.
+    armlint_extend_scan(NULL, g_handle, code, sizeof(jit), 0, 0, NULL, 0);
+    assert(armlint_extend_instructions(NULL) == 0);
+    assert(armlint_extend_skipped(NULL) == 0);
+    assert(armlint_extend_count(NULL, ARMLINT_EXTEND_CHECKED) == 0);
+    assert(armlint_extend_findings(NULL, &n) == NULL && n == 0);
+    assert(armlint_extend_print(NULL, true) == 0);
+    armlint_extend_destroy(NULL);
+}
+
 static void test_registers(void)
 {
     static const uint32_t words[] = {
@@ -27970,6 +28147,7 @@ int main(void)
     test_constants();
     test_literals();
     test_registers();
+    test_extend();
     edit_coverage();
 
     cs_close(&g_handle);

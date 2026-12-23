@@ -38488,3 +38488,1801 @@ void armlint_registers_print(const armlint_registers *registers,
     }
     printf("\n");
 }
+
+// === Extension audit ===
+//
+// See armlint.h. Each register is in one of five states. UNKNOWN: this
+// scan does not know what it holds. ZERO: zero. DEFINED: bits 63:32
+// are a known function of the low half and nothing here follows the
+// value further -- an extension (SXTW, a signed load, a bitfield
+// extract), a constant, a small step of one of those. DEF: a tracked
+// 64-bit write whose upper half is whatever its producer left, which
+// is where a 32-bit reader and a 64-bit reader can disagree. DEF32: a
+// tracked 32-bit write, upper half zero, which is where a reader that
+// sign-extends and one that takes all 64 bits can disagree. A 64-bit
+// register copy and a 64-bit spill to and reload from an sp- or
+// x29-based slot carry a definition, since that is how a value travels
+// between its producer and its readers in register-allocated code.
+
+#define EXT_GPRS 31
+#define EXT_SLOTS 48
+#define EXT_PASSES 32
+#define EXT_REGION_MAX (256u << 10)     // bytes analyzed as one graph
+#define EXT_KINDS (ARMLINT_EXTEND_SIGNED + 1)
+#define EXT_NAMES 96
+
+enum { XS_UNKNOWN, XS_ZERO, XS_DEFINED, XS_DEF32, XS_DEF };
+
+// Which 64-bit reads a definition had, for the verdict.
+enum { XW_INDEX, XW_BASE, XW_ARITH, XW_COUNT };
+
+// Read flags. NEUTRAL: a 64-bit read that only moves the value
+// somewhere this scan does not follow (a store, an FMOV). SEXT: a
+// 32-bit read that sign-extends what it reads.
+#define XR_NEUTRAL 1u
+#define XR_SEXT 2u
+#define XR_SBOUND 4u    // a compare of the sign-extended value
+#define XR_STORED 8u    // the register a store writes to memory
+
+// How an instruction writes a register.
+enum {
+    XH_W,           // a 32-bit write: a new 32-bit definition
+    XH_COPY32,      // mov wd, wm: the source's state when its upper
+                    // half is already zero, else a 32-bit definition
+    XH_ZERO,
+    XH_DEFINED,
+    XH_DEF,         // a new 64-bit definition, formed from src/src2
+    XH_COPY,        // mov xd, xm
+    XH_KEEP,        // an operation that preserves an extension: a
+                    // small step, a shift, a mask
+    XH_SELECT,      // csel: either source
+    XH_LOAD,        // a 64-bit load: the slot's state, else XH_DEF
+    XH_UNKNOWN,
+};
+
+// Instruction flags.
+#define XI_CMP 0x01u        // a CMP or CCMP
+#define XI_BOUND 0x02u      // one that can bound a value
+#define XI_CALL 0x04u
+#define XI_NOFALL 0x08u     // control does not fall through
+#define XI_BRANCH 0x10u     // ends a block
+#define XI_BAD 0x20u        // not an instruction
+#define XI_LANDING 0x40u    // an indirect branch may land here
+
+#define XSP_MOVE 1u
+#define XSP_RESET 2u
+
+struct ext_op {
+    uint8_t reg;
+    uint8_t width;
+    uint8_t kind;
+    uint8_t flags;
+};
+
+struct ext_write {
+    uint8_t reg;
+    uint8_t how;
+    uint8_t src;        // a register, 31 for none (or zero, for a copy)
+    uint8_t src2;
+};
+
+struct ext_insn {
+    uint32_t word;
+    const char *mnem;   // the mnemonic, coarsely
+    struct ext_op reads[4];
+    struct ext_write writes[3];
+    uint8_t nreads;
+    uint8_t nwrites;
+    uint8_t flags;
+    // A load or store through sp (1) or x29 (2), with no index.
+    uint8_t mem_base;
+    uint8_t mem_len;    // bytes each register moves
+    uint8_t mem_n;      // registers moved
+    uint8_t mem_store;
+    uint8_t mem_x;      // they are X registers
+    uint8_t mem_sext;   // a load that sign-extends 32 bits
+    uint8_t mem_any;    // the slot is not known
+    uint8_t mem_rt[2];
+    int32_t mem_disp;
+    uint8_t sp_how;
+    uint8_t sp_pre;     // the move comes before the access
+    int32_t sp_delta;
+    uint32_t clobber;   // registers an undecoded instruction may write
+};
+
+struct ext_def {
+    uint64_t addr;
+    const char *name;
+    bool narrow;        // a 32-bit write
+    bool r32;
+    bool cmp32;         // one of the 32-bit reads was a CMP
+    bool cmp64;         // and a 64-bit CMP saw the whole value
+    bool sext;          // a read sign-extended the low half
+    bool sbound;        // and a compare bounded the sign-extended value
+    bool wide[XW_COUNT];
+    uint64_t r32_addr;
+    const char *r32_name;
+    uint64_t cmp32_addr;
+    uint64_t sext_addr;
+    const char *sext_name;
+    uint64_t wide_addr[XW_COUNT];
+    const char *wide_name[XW_COUNT];
+    int32_t src[2];     // the definitions this one was formed from: a
+                        // base and an index, -1 for none
+};
+
+struct ext_reg {
+    uint8_t state;
+    uint32_t def;       // index into defs for XS_DEF and XS_DEF32
+};
+
+// A frame slot a 64-bit store filled from a register in a known state.
+struct ext_slot {
+    uint8_t base;       // 0 free, 1 sp, 2 x29
+    int32_t disp;
+    struct ext_reg r;
+};
+
+struct ext_regs {
+    struct ext_reg regs[EXT_GPRS];
+    struct ext_slot slots[EXT_SLOTS];
+    // Whether this block has lowered sp: what a call's callee may pop.
+    bool pushed;
+};
+
+struct ext_tally {
+    const char *name;
+    size_t count[EXT_KINDS];
+};
+
+struct armlint_extend {
+    uint64_t instructions;
+    uint64_t skipped;
+    uint64_t defs64;
+    uint64_t defs32;
+    size_t count[EXT_KINDS];
+    struct ext_tally producers[EXT_NAMES];
+    size_t nproducers;
+    armlint_extend_finding *findings;
+    size_t nfindings;
+    size_t capfindings;
+    // The function being scanned, and the copy of its name its
+    // findings share (the caller's goes away with its symbol table).
+    const char *func;
+    uint64_t func_addr;
+    char *func_copy;
+    char **names;
+    size_t nnames;
+    size_t capnames;
+    unsigned features;
+    // Per-region scratch.
+    struct ext_def *defs;
+    size_t ndefs;
+    size_t capdefs;
+    int32_t *def_at;        // three per instruction, one per write
+    bool collect;           // the final pass: record reads
+    struct ext_regs cur;
+};
+
+armlint_extend *armlint_extend_create(void)
+{
+    return calloc(1, sizeof(armlint_extend));
+}
+
+void armlint_extend_destroy(armlint_extend *extend)
+{
+    if (extend == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < extend->nnames; i++) {
+        free(extend->names[i]);
+    }
+    free(extend->names);
+    free(extend->findings);
+    free(extend->defs);
+    free(extend);
+}
+
+uint64_t armlint_extend_instructions(const armlint_extend *extend)
+{
+    return extend != NULL ? extend->instructions : 0;
+}
+
+uint64_t armlint_extend_skipped(const armlint_extend *extend)
+{
+    return extend != NULL ? extend->skipped : 0;
+}
+
+size_t armlint_extend_count(const armlint_extend *extend, unsigned kind)
+{
+    return extend != NULL && kind < EXT_KINDS ? extend->count[kind] : 0;
+}
+
+const armlint_extend_finding *armlint_extend_findings(
+    const armlint_extend *extend, size_t *count)
+{
+    *count = extend != NULL ? extend->nfindings : 0;
+    return extend != NULL ? extend->findings : NULL;
+}
+
+// --- The decoder: what one word reads and writes ---
+
+static void xd_read(struct ext_insn *e, unsigned reg, unsigned width,
+                    unsigned kind, unsigned flags)
+{
+    if (reg >= EXT_GPRS || e->nreads == 4) {
+        return;
+    }
+    e->reads[e->nreads++] = (struct ext_op) {
+        (uint8_t)reg, (uint8_t)width, (uint8_t)kind, (uint8_t)flags
+    };
+}
+
+static void xd_write(struct ext_insn *e, unsigned reg, unsigned how,
+                     unsigned src, unsigned src2)
+{
+    if (reg >= EXT_GPRS || e->nwrites == 3) {
+        return;
+    }
+    e->writes[e->nwrites++] = (struct ext_write) {
+        (uint8_t)reg, (uint8_t)how, (uint8_t)src, (uint8_t)src2
+    };
+}
+
+// A load or store of n registers of len bytes each at [rn + disp],
+// with writeback mode wb (0 none, 1 post-index, 3 pre-index) of delta.
+static void xd_mem(struct ext_insn *e, unsigned rn, int32_t disp,
+                   unsigned len, unsigned n, bool store, bool x,
+                   unsigned rt, unsigned rt2, unsigned wb, int32_t delta)
+{
+    xd_read(e, rn, 64, XW_BASE, 0);
+    if (rn == 31 || rn == 29) {
+        e->mem_base = rn == 31 ? 1 : 2;
+        e->mem_len = (uint8_t)len;
+        e->mem_n = (uint8_t)n;
+        e->mem_store = store;
+        e->mem_x = x;
+        e->mem_rt[0] = (uint8_t)rt;
+        e->mem_rt[1] = (uint8_t)rt2;
+        e->mem_disp = wb != 0 && rn == 31 ? 0 : disp;
+        if (wb == 1) {
+            e->mem_disp = 0;
+        }
+    }
+    if (wb == 0) {
+        return;
+    }
+    if (rn == 31) {
+        e->sp_how = XSP_MOVE;
+        e->sp_pre = wb == 3;
+        e->sp_delta = delta;
+    } else {
+        // x29 moved: its slots are dropped when it is written.
+        if (rn == 29) {
+            e->mem_base = 0;
+        }
+        xd_write(e, rn, XH_KEEP, rn, 31);
+    }
+}
+
+static int32_t xd_sext(uint32_t v, unsigned bits)
+{
+    uint32_t sign = 1u << (bits - 1);
+    return (int32_t)((v ^ sign) - sign);
+}
+
+// Data processing, immediate.
+static bool xd_dp_imm(uint32_t op, struct ext_insn *e)
+{
+    unsigned rd = op & 31u, rn = (op >> 5) & 31u;
+    bool sf = (op >> 31) != 0;
+    unsigned w = sf ? 64 : 32;
+    switch ((op >> 23) & 7u) {
+    case 0:
+    case 1:
+        e->mnem = sf ? "adrp" : "adr";
+        xd_write(e, rd, XH_DEF, 31, 31);
+        return true;
+    case 2: {
+        bool sub = ((op >> 30) & 1u) != 0, setf = ((op >> 29) & 1u) != 0;
+        uint32_t imm = (op >> 10) & 0xFFFu;
+        if ((op >> 22) & 1u) {
+            imm <<= 12;
+        }
+        e->mnem = sub ? "sub" : "add";
+        xd_read(e, rn, w, XW_ARITH, 0);
+        if (setf && rd == 31) {
+            e->mnem = sub ? "cmp" : "cmn";
+            if (sub) {
+                // Not CMP x, #1: with B.VS that is the INT64_MIN test
+                // after a 64-bit truncation, not a bound.
+                e->flags |= XI_CMP | (imm >= 2 ? XI_BOUND : 0);
+            }
+            return true;
+        }
+        if (rd == 31) {
+            if (rn == 31) {
+                e->sp_how = XSP_MOVE;
+                e->sp_delta = sub ? -(int32_t)imm : (int32_t)imm;
+            } else {
+                e->sp_how = XSP_RESET;
+            }
+            return true;
+        }
+        if (!sf) {
+            xd_write(e, rd, XH_W, 31, 31);
+        } else if (rn == 31) {
+            xd_write(e, rd, XH_DEF, 31, 31);
+        } else if (imm == 0 && !setf) {
+            e->mnem = "mov";
+            xd_write(e, rd, XH_COPY, rn, 31);
+        } else {
+            xd_write(e, rd, imm <= 0x10000u ? XH_KEEP : XH_DEF, rn, 31);
+        }
+        return true;
+    }
+    case 4: {
+        unsigned opc = (op >> 29) & 3u;
+        uint64_t mask;
+        if (!decode_bitmask_imm_value((op >> 22) & 1u, (op >> 16) & 63u,
+                                      (op >> 10) & 63u, w, &mask)) {
+            return false;
+        }
+        static const char *const names[4] = {"and", "orr", "eor", "ands"};
+        e->mnem = names[opc];
+        bool test = opc == 3 && rd == 31;
+        if (test) {
+            e->mnem = "tst";
+        }
+        if (!sf) {
+            xd_read(e, rn, 32, XW_ARITH, 0);
+            if (!test) {
+                xd_write(e, rd, opc == 1 && rn == 31 ? XH_DEFINED : XH_W,
+                         31, 31);
+            }
+            return true;
+        }
+        bool low = (mask >> 32) == 0;
+        if ((opc == 0 || opc == 3) && low) {
+            // The mask keeps only the low half: a zero-extension.
+            xd_read(e, rn, 32, XW_ARITH, 0);
+            if (!test) {
+                xd_write(e, rd, XH_DEFINED, 31, 31);
+            }
+            return true;
+        }
+        xd_read(e, rn, 64, XW_ARITH, 0);
+        if (test) {
+            return true;
+        }
+        if (opc == 1 && rn == 31) {
+            e->mnem = "mov";
+            bool sext = (mask >> 31) == 0x1FFFFFFFFull;
+            xd_write(e, rd, low || sext ? XH_DEFINED : XH_DEF, 31, 31);
+        } else if (low || opc == 0) {
+            xd_write(e, rd, XH_KEEP, rn, 31);
+        } else {
+            xd_write(e, rd, XH_DEF, 31, 31);
+        }
+        return true;
+    }
+    case 5: {
+        unsigned opc = (op >> 29) & 3u, hw = (op >> 21) & 3u;
+        uint32_t imm = (op >> 5) & 0xFFFFu;
+        if (opc == 1 || (!sf && hw > 1)) {
+            return false;
+        }
+        e->mnem = opc == 3 ? "movk" : "mov";
+        if (opc == 3) {
+            // A MOVK of the low half leaves the upper half as it was.
+            if (!sf) {
+                xd_write(e, rd, XH_DEFINED, 31, 31);
+            } else if (hw >= 2) {
+                xd_write(e, rd, XH_DEF, 31, 31);
+            }
+        } else if (opc == 2 && imm == 0) {
+            xd_write(e, rd, XH_ZERO, 31, 31);
+        } else {
+            xd_write(e, rd, !sf || hw < 2 ? XH_DEFINED : XH_DEF, 31, 31);
+        }
+        return true;
+    }
+    case 6: {
+        unsigned opc = (op >> 29) & 3u;
+        unsigned immr = (op >> 16) & 63u, imms = (op >> 10) & 63u;
+        if (opc == 3 || ((op >> 22) & 1u) != (sf ? 1u : 0u)
+                || (!sf && (immr > 31 || imms > 31))) {
+            return false;
+        }
+        static const char *const names[3] = {"sbfm", "bfm", "ubfm"};
+        e->mnem = names[opc];
+        if (!sf) {
+            xd_read(e, rn, 32, XW_ARITH, 0);
+            if (opc == 1) {
+                xd_read(e, rd, 32, XW_ARITH, 0);
+            }
+            xd_write(e, rd, XH_W, 31, 31);
+            return true;
+        }
+        if (opc == 1) {
+            xd_read(e, rn, 64, XW_ARITH, 0);
+            xd_read(e, rd, 64, XW_ARITH, 0);
+            xd_write(e, rd, XH_DEF, 31, 31);
+            return true;
+        }
+        bool sext = opc == 0 && imms == 31;
+        if (sext && immr == 0) {
+            e->mnem = "sxtw";
+        }
+        if (imms >= immr) {
+            // An extract of bits imms:immr -- a shift right when imms
+            // is 63.
+            if (imms < 32) {
+                xd_read(e, rn, 32, XW_ARITH, sext ? XR_SEXT : 0);
+                xd_write(e, rd, XH_DEFINED, 31, 31);
+                return true;
+            }
+            xd_read(e, rn, 64, XW_ARITH, 0);
+            if (imms == 63) {
+                e->mnem = opc == 0 ? "asr" : "lsr";
+            }
+            if (imms - immr < 32) {
+                xd_write(e, rd, XH_DEFINED, 31, 31);
+            } else {
+                xd_write(e, rd, XH_KEEP, rn, 31);
+            }
+            return true;
+        }
+        // The low imms+1 bits moved up by 64-immr: a shift left, or an
+        // extension and a shift at once.
+        if (imms < 32) {
+            xd_read(e, rn, 32, XW_ARITH, sext ? XR_SEXT : 0);
+            xd_write(e, rd, XH_DEFINED, 31, 31);
+        } else {
+            e->mnem = "lsl";
+            xd_read(e, rn, 64, XW_ARITH, 0);
+            xd_write(e, rd, XH_DEF, 31, rn);
+        }
+        return true;
+    }
+    case 7:
+        if (((op >> 29) & 3u) != 0 || ((op >> 21) & 1u) != 0
+                || ((op >> 22) & 1u) != (sf ? 1u : 0u)) {
+            return false;
+        }
+        e->mnem = "extr";
+        xd_read(e, rn, w, XW_ARITH, 0);
+        xd_read(e, (op >> 16) & 31u, w, XW_ARITH, 0);
+        xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Branches, exceptions and system instructions.
+static bool xd_branch(uint32_t op, struct ext_insn *e)
+{
+    unsigned rt = op & 31u, rn = (op >> 5) & 31u;
+    if ((op & 0x7C000000u) == 0x14000000u) {
+        bool link = (op >> 31) != 0;
+        e->mnem = link ? "bl" : "b";
+        e->flags |= XI_BRANCH | (link ? XI_CALL : XI_NOFALL);
+        return true;
+    }
+    if ((op & 0x7E000000u) == 0x34000000u) {
+        e->mnem = (op >> 24) & 1u ? "cbnz" : "cbz";
+        xd_read(e, rt, (op >> 31) ? 64 : 32, XW_ARITH, 0);
+        e->flags |= XI_BRANCH;
+        return true;
+    }
+    if ((op & 0x7E000000u) == 0x36000000u) {
+        // A test of a bit below 32 is encoded on the W register
+        // whatever the value's width, so it says nothing about it.
+        e->mnem = (op >> 24) & 1u ? "tbnz" : "tbz";
+        if (op >> 31) {
+            xd_read(e, rt, 64, XW_ARITH, 0);
+        }
+        e->flags |= XI_BRANCH;
+        return true;
+    }
+    if ((op & 0xFF000000u) == 0x54000000u) {
+        e->mnem = "b.cond";
+        e->flags |= XI_BRANCH;
+        return true;
+    }
+    if ((op & 0xFF000000u) == 0xD4000000u) {
+        unsigned opc = (op >> 21) & 7u;
+        e->mnem = "exception";
+        if (opc == 0 && (op & 3u) == 1) {
+            // SVC: the kernel returns its result in x0 (and x1).
+            e->clobber = 3u;
+        } else if (opc == 1 || opc == 2) {
+            e->flags |= XI_BRANCH | XI_NOFALL;
+        }
+        return true;
+    }
+    if ((op & 0xFFC00000u) == 0xD5000000u) {
+        e->mnem = "system";
+        if ((op >> 21) & 1u) {
+            e->mnem = "mrs";
+            xd_write(e, rt, XH_DEF, 31, 31);
+        } else if ((op & 0xFFFFFF3Fu) == 0xD503241Fu
+                   && ((op >> 6) & 3u) != 0) {
+            e->flags |= XI_LANDING;
+        }
+        return true;
+    }
+    if ((op & 0xFE000000u) == 0xD6000000u) {
+        unsigned opc = (op >> 21) & 0xFu;
+        bool link = (opc & 7u) == 1;
+        e->mnem = link ? "blr" : (opc & 7u) == 2 ? "ret" : "br";
+        xd_read(e, rn, 64, XW_ARITH, 0);
+        e->flags |= XI_BRANCH | (link ? XI_CALL : XI_NOFALL);
+        return true;
+    }
+    return false;
+}
+
+// Loads and stores.
+static bool xd_ldst(uint32_t op, struct ext_insn *e)
+{
+    unsigned rt = op & 31u, rn = (op >> 5) & 31u;
+    unsigned size = op >> 30;
+    bool fp = ((op >> 26) & 1u) != 0;
+    if ((op & 0x3B000000u) == 0x18000000u) {
+        // A literal load.
+        e->mnem = "ldr";
+        if (!fp) {
+            if (size == 0) {
+                xd_write(e, rt, XH_W, 31, 31);
+            } else if (size == 1) {
+                xd_write(e, rt, XH_DEF, 31, 31);
+            } else if (size == 2) {
+                e->mnem = "ldrsw";
+                xd_write(e, rt, XH_DEFINED, 31, 31);
+            }
+        }
+        return true;
+    }
+    if ((op & 0x3A000000u) == 0x28000000u) {
+        // A pair.
+        unsigned mode = (op >> 23) & 3u;
+        bool load = ((op >> 22) & 1u) != 0;
+        unsigned rt2 = (op >> 10) & 31u;
+        unsigned len;
+        bool x = false, sw = false;
+        if (fp) {
+            if (size == 3) {
+                return false;
+            }
+            len = 4u << size;
+        } else if (size == 0) {
+            len = 4;
+        } else if (size == 2) {
+            len = 8;
+            x = true;
+        } else if (size == 1 && load) {
+            len = 4;
+            sw = true;
+        } else {
+            return false;
+        }
+        int32_t disp = xd_sext((op >> 15) & 0x7Fu, 7) * (int32_t)len;
+        e->mnem = load ? (sw ? "ldpsw" : "ldp") : "stp";
+        unsigned wb = mode == 1 || mode == 3 ? mode : 0;
+        if (!fp && !load) {
+            unsigned flags = XR_STORED | (x ? XR_NEUTRAL : 0);
+            xd_read(e, rt, x ? 64 : 32, XW_ARITH, flags);
+            xd_read(e, rt2, x ? 64 : 32, XW_ARITH, flags);
+        }
+        xd_mem(e, rn, disp, len, 2, !load, x && !fp, rt, rt2, wb, disp);
+        e->mem_sext = sw;
+        if (!fp && load) {
+            unsigned how = x ? XH_LOAD : sw ? XH_DEFINED : XH_W;
+            xd_write(e, rt, how, 0, 31);
+            xd_write(e, rt2, how, 1, 31);
+        }
+        return true;
+    }
+    if ((op & 0x3A000000u) != 0x38000000u) {
+        return false;
+    }
+    unsigned opc = (op >> 22) & 3u;
+    unsigned len, scale;
+    if (fp) {
+        if ((opc & 2u) != 0 && size != 0) {
+            return false;
+        }
+        scale = (opc & 2u) != 0 ? 4 : size;
+    } else {
+        if (opc == 3 && size >= 2) {
+            return false;
+        }
+        scale = size;
+    }
+    len = 1u << scale;
+    int32_t disp = 0;
+    unsigned wb = 0;
+    bool regoff = false;
+    if ((op >> 24) & 1u) {
+        disp = (int32_t)(((op >> 10) & 0xFFFu) << scale);
+    } else if (((op >> 21) & 1u) == 0) {
+        disp = xd_sext((op >> 12) & 0x1FFu, 9);
+        unsigned mode = (op >> 10) & 3u;
+        wb = mode == 1 || mode == 3 ? mode : 0;
+    } else if (((op >> 10) & 3u) == 2) {
+        regoff = true;
+    } else {
+        return false;
+    }
+    bool store = fp ? (opc & 1u) == 0 : opc == 0;
+    bool prefetch = !fp && opc == 2 && size == 3;
+    bool x = !fp && size == 3 && opc < 2;
+    e->mnem = store ? "str" : "ldr";
+    if (regoff) {
+        unsigned option = (op >> 13) & 7u;
+        if ((option & 2u) == 0) {
+            return false;
+        }
+        unsigned rm = (op >> 16) & 31u;
+        if (option & 1u) {
+            xd_read(e, rm, 64, XW_INDEX, 0);
+        } else {
+            xd_read(e, rm, 32, XW_INDEX, option == 6 ? XR_SEXT : 0);
+        }
+        xd_read(e, rn, 64, XW_BASE, 0);
+        // A frame slot too far for an immediate offset: which one is
+        // not known, so a load says nothing and a store may hit any.
+        if (rn == 31 || rn == 29) {
+            e->mem_base = rn == 31 ? 1 : 2;
+            e->mem_any = 1;
+            e->mem_store = store;
+        }
+    }
+    if (!fp && store) {
+        xd_read(e, rt, x ? 64 : 32, XW_ARITH,
+                XR_STORED | (x ? XR_NEUTRAL : 0));
+    }
+    if (!regoff) {
+        if (prefetch) {
+            xd_read(e, rn, 64, XW_BASE, 0);
+            return true;
+        }
+        xd_mem(e, rn, disp, len, 1, store, x, rt, 31, wb, disp);
+        e->mem_sext = !fp && !store && opc == 2 && size == 2;
+    }
+    if (!fp && !store && !prefetch) {
+        if (opc == 1) {
+            xd_write(e, rt, size == 3 ? XH_LOAD : XH_W, 0, 31);
+        } else if (opc == 2) {
+            e->mnem = "ldrs";
+            xd_write(e, rt, XH_DEFINED, 31, 31);
+        } else {
+            e->mnem = "ldrs";
+            xd_write(e, rt, XH_W, 31, 31);
+        }
+    }
+    return true;
+}
+
+// Data processing, register.
+static bool xd_dp_reg(uint32_t op, struct ext_insn *e)
+{
+    unsigned rd = op & 31u, rn = (op >> 5) & 31u, rm = (op >> 16) & 31u;
+    bool sf = (op >> 31) != 0;
+    unsigned w = sf ? 64 : 32;
+    unsigned imm6 = (op >> 10) & 63u;
+    if (((op >> 28) & 1u) == 0) {
+        if (!sf && imm6 > 31 && ((op >> 24) & 1u) + ((op >> 21) & 1u) < 2) {
+            return false;
+        }
+        if (((op >> 24) & 1u) == 0) {
+            // Logical, shifted register.
+            unsigned opc = (op >> 29) & 3u;
+            bool n = ((op >> 21) & 1u) != 0;
+            static const char *const names[4] = {"and", "orr", "eor", "ands"};
+            e->mnem = names[opc];
+            if (opc == 1 && !n && rn == 31 && imm6 == 0) {
+                e->mnem = "mov";
+                if (rm == 31) {
+                    xd_write(e, rd, XH_ZERO, 31, 31);
+                } else if (sf) {
+                    xd_write(e, rd, XH_COPY, rm, 31);
+                } else {
+                    xd_read(e, rm, 32, XW_ARITH, 0);
+                    xd_write(e, rd, XH_COPY32, rm, 31);
+                }
+                return true;
+            }
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_read(e, rm, w, XW_ARITH, 0);
+            if (opc == 3 && rd == 31) {
+                e->mnem = "tst";
+                return true;
+            }
+            if (opc == 2 && !n && rn == rm && imm6 == 0) {
+                xd_write(e, rd, XH_ZERO, 31, 31);
+            } else {
+                xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+            }
+            return true;
+        }
+        bool sub = ((op >> 30) & 1u) != 0, setf = ((op >> 29) & 1u) != 0;
+        e->mnem = sub ? "sub" : "add";
+        if (((op >> 21) & 1u) == 0) {
+            // Add or subtract, shifted register.
+            if (((op >> 22) & 3u) == 3) {
+                return false;
+            }
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_read(e, rm, w, XW_ARITH, 0);
+            if (setf && rd == 31) {
+                e->mnem = sub ? "cmp" : "cmn";
+                if (sub) {
+                    e->flags |= XI_CMP | XI_BOUND;
+                }
+                return true;
+            }
+            if (!sf) {
+                xd_write(e, rd, XH_W, 31, 31);
+            } else {
+                xd_write(e, rd, XH_DEF, rn, sub ? 31 : rm);
+            }
+            return true;
+        }
+        // Add or subtract, extended register: rn and rd may be sp.
+        if (((op >> 22) & 3u) != 0) {
+            return false;
+        }
+        unsigned option = (op >> 13) & 7u;
+        bool wide = (option & 3u) == 3;
+        // A compare of the sign-extended value against an unsigned
+        // bound proves bit 31 clear, where the two extensions agree:
+        // it is the check, not a use that disagrees with one.
+        bool compare = setf && rd == 31;
+        xd_read(e, rn, w, XW_ARITH, 0);
+        if (wide) {
+            xd_read(e, rm, 64, XW_ARITH, 0);
+        } else {
+            xd_read(e, rm, 32, XW_ARITH,
+                    option != 6 ? 0 : compare ? XR_SBOUND : XR_SEXT);
+        }
+        if (compare) {
+            e->mnem = sub ? "cmp" : "cmn";
+            if (sub) {
+                e->flags |= XI_CMP | XI_BOUND;
+            }
+            return true;
+        }
+        if (rd == 31) {
+            e->sp_how = XSP_RESET;
+            return true;
+        }
+        if (!sf) {
+            xd_write(e, rd, XH_W, 31, 31);
+        } else {
+            xd_write(e, rd, XH_DEF, rn, wide && !sub ? rm : 31);
+        }
+        return true;
+    }
+    if ((op >> 24) & 1u) {
+        // Three sources.
+        unsigned ra = (op >> 10) & 31u;
+        if (((op >> 29) & 3u) != 0) {
+            return false;
+        }
+        switch ((op >> 21) & 7u) {
+        case 0:
+            e->mnem = "madd";
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_read(e, rm, w, XW_ARITH, 0);
+            xd_read(e, ra, w, XW_ARITH, 0);
+            xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+            return true;
+        case 1:
+        case 5: {
+            if (!sf) {
+                return false;
+            }
+            bool s = ((op >> 21) & 7u) == 1;
+            e->mnem = s ? "smaddl" : "umaddl";
+            xd_read(e, rn, 32, XW_ARITH, s ? XR_SEXT : 0);
+            xd_read(e, rm, 32, XW_ARITH, s ? XR_SEXT : 0);
+            xd_read(e, ra, 64, XW_ARITH, 0);
+            xd_write(e, rd, XH_DEF, 31, 31);
+            return true;
+        }
+        case 2:
+        case 6:
+            if (!sf || ((op >> 15) & 1u) != 0) {
+                return false;
+            }
+            e->mnem = "mulh";
+            xd_read(e, rn, 64, XW_ARITH, 0);
+            xd_read(e, rm, 64, XW_ARITH, 0);
+            xd_write(e, rd, XH_DEF, 31, 31);
+            return true;
+        default:
+            return false;
+        }
+    }
+    switch ((op >> 21) & 0xFu) {
+    case 0:
+        if (imm6 != 0) {
+            return false;
+        }
+        e->mnem = (op >> 30) & 1u ? "sbc" : "adc";
+        xd_read(e, rn, w, XW_ARITH, 0);
+        xd_read(e, rm, w, XW_ARITH, 0);
+        xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+        return true;
+    case 2: {
+        if (((op >> 10) & 1u) != 0 || ((op >> 4) & 1u) != 0
+                || ((op >> 29) & 1u) == 0) {
+            return false;
+        }
+        bool imm = ((op >> 11) & 1u) != 0;
+        bool sub = ((op >> 30) & 1u) != 0;
+        e->mnem = sub ? "ccmp" : "ccmn";
+        xd_read(e, rn, w, XW_ARITH, 0);
+        if (!imm) {
+            xd_read(e, rm, w, XW_ARITH, 0);
+        }
+        if (sub) {
+            e->flags |= XI_CMP | (!imm || rm >= 2 ? XI_BOUND : 0);
+        }
+        return true;
+    }
+    case 4: {
+        if (((op >> 29) & 1u) != 0 || ((op >> 11) & 1u) != 0) {
+            return false;
+        }
+        bool inc = ((op >> 10) & 1u) != 0, inv = ((op >> 30) & 1u) != 0;
+        e->mnem = "csel";
+        if (!sf) {
+            xd_read(e, rn, 32, XW_ARITH, 0);
+            xd_read(e, rm, 32, XW_ARITH, 0);
+            xd_write(e, rd, rn == 31 && rm == 31 ? XH_DEFINED : XH_W, 31, 31);
+        } else if (!inc && !inv) {
+            xd_write(e, rd, XH_SELECT, rn, rm);
+        } else if (rn == 31 && rm == 31) {
+            e->mnem = "cset";
+            xd_write(e, rd, XH_DEFINED, 31, 31);
+        } else {
+            xd_read(e, rn, 64, XW_ARITH, 0);
+            xd_read(e, rm, 64, XW_ARITH, 0);
+            xd_write(e, rd, XH_DEF, 31, 31);
+        }
+        return true;
+    }
+    case 6: {
+        if ((op >> 29) & 1u) {
+            return false;
+        }
+        if ((op >> 30) & 1u) {
+            // One source: bit and byte reversals, and the counts.
+            if (rm != 0 || imm6 > 8) {
+                return false;
+            }
+            e->mnem = imm6 >= 4 ? "count" : "rev";
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_write(e, rd, !sf ? XH_W
+                            : imm6 >= 4 && imm6 <= 7 ? XH_DEFINED : XH_DEF,
+                     31, 31);
+            return true;
+        }
+        if (imm6 >= 8 && imm6 <= 11) {
+            // A shift by a register reads six bits of it.
+            static const char *const names[4] = {"lsl", "lsr", "asr", "ror"};
+            e->mnem = names[imm6 - 8];
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_write(e, rd, sf ? XH_DEF : XH_W, 31, imm6 == 8 ? rn : 31);
+            return true;
+        }
+        if (imm6 == 2 || imm6 == 3 || (imm6 >= 24 && imm6 <= 27)) {
+            e->mnem = imm6 == 2 ? "udiv" : imm6 == 3 ? "sdiv" : "minmax";
+            xd_read(e, rn, w, XW_ARITH, 0);
+            xd_read(e, rm, w, XW_ARITH, 0);
+            xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+            return true;
+        }
+        if (imm6 >= 16 && imm6 <= 23) {
+            e->mnem = "crc32";
+            xd_read(e, rn, 32, XW_ARITH, 0);
+            xd_read(e, rm, w, XW_ARITH, 0);
+            xd_write(e, rd, XH_W, 31, 31);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+// The FP and SIMD instructions that move a value to or from a general
+// register.
+static bool xd_fp(uint32_t op, struct ext_insn *e)
+{
+    unsigned rd = op & 31u, rn = (op >> 5) & 31u;
+    bool sf = (op >> 31) != 0;
+    if ((op & 0x7F20FC00u) == 0x1E200000u) {
+        unsigned opcode = (op >> 16) & 7u, rmode = (op >> 19) & 3u;
+        if (opcode == 2 || opcode == 3) {
+            e->mnem = opcode == 2 ? "scvtf" : "ucvtf";
+            xd_read(e, rn, sf ? 64 : 32, XW_ARITH, 0);
+        } else if (opcode == 7) {
+            e->mnem = "fmov";
+            xd_read(e, rn, sf ? 64 : 32, XW_ARITH, XR_NEUTRAL);
+        } else {
+            static const char *const to_int[4][2] = {
+                {"fcvtns", "fcvtnu"}, {"fcvtps", "fcvtpu"},
+                {"fcvtms", "fcvtmu"}, {"fcvtzs", "fcvtzu"},
+            };
+            e->mnem = opcode == 6 ? (rmode == 3 ? "fjcvtzs" : "fmov")
+                    : opcode >= 4 ? (opcode == 4 ? "fcvtas" : "fcvtau")
+                    : to_int[rmode][opcode];
+            xd_write(e, rd, sf ? XH_DEF : XH_W, 31, 31);
+        }
+        return true;
+    }
+    if ((op & 0xBFE08400u) == 0x0E000400u) {
+        unsigned imm4 = (op >> 11) & 0xFu, imm5 = (op >> 16) & 0x1Fu;
+        bool q = ((op >> 30) & 1u) != 0;
+        e->mnem = "simd";
+        if (imm4 == 7) {
+            e->mnem = "umov";
+            xd_write(e, rd, q ? XH_DEF : XH_W, 31, 31);
+        } else if (imm4 == 5) {
+            e->mnem = "smov";
+            xd_write(e, rd, q ? XH_DEFINED : XH_W, 31, 31);
+        } else if (imm4 == 3 || imm4 == 1) {
+            xd_read(e, rn, (imm5 & 0xFu) == 8 ? 64 : 32, XW_ARITH,
+                    XR_NEUTRAL);
+        }
+        return true;
+    }
+    return false;
+}
+
+// Decode one word. What the tables above do not know is left to
+// Capstone, which says only which registers it may write.
+static void ext_decode(csh handle, cs_insn *scratch, const uint8_t *code,
+                       uint64_t addr, unsigned features, struct ext_insn *e)
+{
+    uint32_t op = buf_word_at(code, 0);
+    memset(e, 0, sizeof(*e));
+    e->word = op;
+    e->mnem = "other";
+    bool known = false;
+    if ((op >> 16) == 0) {
+        // UDF, and the zero padding between functions.
+        e->flags |= XI_BAD | XI_BRANCH | XI_NOFALL;
+        return;
+    }
+    if ((op & 0x1C000000u) == 0x10000000u) {
+        known = xd_dp_imm(op, e);
+    } else if ((op & 0x1C000000u) == 0x14000000u) {
+        known = xd_branch(op, e);
+    } else if ((op & 0x0A000000u) == 0x08000000u) {
+        known = xd_ldst(op, e);
+    } else if ((op & 0x0E000000u) == 0x0A000000u) {
+        known = xd_dp_reg(op, e);
+    } else if ((op & 0x0E000000u) == 0x0E000000u) {
+        known = xd_fp(op, e);
+    }
+    if (known) {
+        // V8 decompresses a pointer by adding or ORing the cage base
+        // in x28 to its low half: the upper half of the result is a
+        // known function of the lower, like any other extension.
+        // A constant offset from it is a root. And every tagged field
+        // is stored as its low half, which says nothing about the
+        // width of what was stored.
+        if ((features & ARMLINT_FEATURE_V8CAGE) != 0) {
+            if (((op & 0xFFE0FFE0u) == 0xAA000380u          // orr
+                    || (op & 0xFFE0FFE0u) == 0x8B000380u    // add
+                    || (op & 0xFFE0FFE0u) == 0x8B204380u    // add, uxtw
+                    || (op & 0xFF8003E0u) == 0x91000380u)   // add, #imm
+                    && e->nwrites == 1) {
+                e->writes[0].how = XH_DEFINED;
+            }
+            for (unsigned i = 0; i < e->nreads; i++) {
+                if ((e->reads[i].flags & XR_STORED) != 0) {
+                    e->reads[i].width = 64;
+                    e->reads[i].flags |= XR_NEUTRAL;
+                }
+            }
+        }
+        return;
+    }
+    memset(e, 0, sizeof(*e));
+    e->word = op;
+    e->mnem = "other";
+    const uint8_t *p = code;
+    size_t size = 4;
+    uint64_t address = addr;
+    if (!cs_disasm_iter(handle, &p, &size, &address, scratch)) {
+        e->flags |= XI_BAD | XI_BRANCH | XI_NOFALL;
+        return;
+    }
+    e->clobber = insn_gpr_write_mask(scratch);
+}
+
+// --- The dataflow ---
+
+static void ext_reset(struct ext_regs *s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+static struct ext_slot *ext_slot_find(struct ext_regs *s, unsigned base,
+                                      int32_t disp)
+{
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        if (s->slots[i].base == base && s->slots[i].disp == disp) {
+            return &s->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static bool ext_slot_put(struct ext_regs *s, unsigned base, int32_t disp,
+                         struct ext_reg r)
+{
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        if (s->slots[i].base == 0) {
+            s->slots[i].base = (uint8_t)base;
+            s->slots[i].disp = disp;
+            s->slots[i].r = r;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A store of len bytes at [base + disp] ends any slot it overlaps.
+static void ext_slot_clobber(struct ext_regs *s, unsigned base,
+                             int32_t disp, unsigned len)
+{
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        struct ext_slot *sl = &s->slots[i];
+        if (sl->base == base && sl->disp < disp + (int32_t)len
+                && disp < sl->disp + 8) {
+            sl->base = 0;
+        }
+    }
+}
+
+static void ext_slot_drop_base(struct ext_regs *s, unsigned base)
+{
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        if (s->slots[i].base == base) {
+            s->slots[i].base = 0;
+        }
+    }
+}
+
+// sp moved by delta: what was at [sp + d] is now at [sp + d - delta],
+// and what the move freed is gone.
+static void ext_sp_move(struct ext_regs *s, int32_t delta)
+{
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        struct ext_slot *sl = &s->slots[i];
+        if (sl->base == 1) {
+            sl->disp -= delta;
+            if (sl->disp < 0) {
+                sl->base = 0;
+            }
+        }
+    }
+}
+
+// The meet at a join: a 64-bit definition on any path wins, then a
+// 32-bit one (the lower index when two of a kind meet, so the result
+// does not depend on visiting order), then UNKNOWN, then DEFINED: the
+// shape a selector gets wrong is the phi of a zero-extended value and
+// a 64-bit truncation. Returns whether `into` changed.
+static bool ext_meet_reg(struct ext_reg *into, struct ext_reg from)
+{
+    struct ext_reg m = *into;
+    if (from.state >= XS_DEF32 && m.state >= XS_DEF32) {
+        if (from.state > m.state
+                || (from.state == m.state && from.def < m.def)) {
+            m = from;
+        }
+    } else if (from.state >= XS_DEF32) {
+        m = from;
+    } else if (m.state >= XS_DEF32) {
+        // keep
+    } else if (m.state == XS_UNKNOWN || from.state == XS_UNKNOWN) {
+        m.state = XS_UNKNOWN;
+    } else if (m.state != from.state) {
+        m.state = XS_DEFINED;
+    }
+    bool changed = m.state != into->state
+        || (m.state >= XS_DEF32 && m.def != into->def);
+    *into = m;
+    return changed;
+}
+
+static bool ext_meet(struct ext_regs *into, const struct ext_regs *from)
+{
+    bool changed = false;
+    for (int g = 0; g < EXT_GPRS; g++) {
+        changed |= ext_meet_reg(&into->regs[g], from->regs[g]);
+    }
+    // Slots meet like registers, a slot one path does not know counting
+    // as UNKNOWN: a definition on either path survives the join, a
+    // known extension only if both paths stored one.
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        struct ext_slot *is = &into->slots[i];
+        if (is->base == 0) {
+            continue;
+        }
+        const struct ext_slot *fs = ext_slot_find(
+            (struct ext_regs *)from, is->base, is->disp);
+        if (fs != NULL) {
+            changed |= ext_meet_reg(&is->r, fs->r);
+        } else if (is->r.state < XS_DEF32) {
+            is->base = 0;
+            changed = true;
+        }
+    }
+    for (int i = 0; i < EXT_SLOTS; i++) {
+        const struct ext_slot *fs = &from->slots[i];
+        if (fs->base == 0 || fs->r.state < XS_DEF32
+                || ext_slot_find(into, fs->base, fs->disp) != NULL) {
+            continue;
+        }
+        changed |= ext_slot_put(into, fs->base, fs->disp, fs->r);
+    }
+    return changed;
+}
+
+// Write `write` of instruction `inst` makes a definition: the same one
+// on every pass, so that the fixpoint converges and the final pass's
+// reads land where the earlier passes' states pointed.
+static struct ext_reg ext_new_def(armlint_extend *x, size_t inst,
+                                  unsigned write, uint64_t addr,
+                                  const struct ext_insn *e, bool narrow,
+                                  struct ext_reg base, struct ext_reg index)
+{
+    struct ext_reg r = {XS_UNKNOWN, 0};
+    int32_t k = x->def_at[3 * inst + write];
+    if (k < 0) {
+        if (x->ndefs == x->capdefs) {
+            size_t cap = x->capdefs ? 2 * x->capdefs : 256;
+            struct ext_def *d = realloc(x->defs, cap * sizeof(*d));
+            if (d == NULL) {
+                return r;
+            }
+            x->defs = d;
+            x->capdefs = cap;
+        }
+        k = (int32_t)x->ndefs++;
+        x->def_at[3 * inst + write] = k;
+        struct ext_def *d = &x->defs[k];
+        memset(d, 0, sizeof(*d));
+        d->addr = addr;
+        d->name = e->mnem;
+        d->narrow = narrow;
+        d->src[0] = d->src[1] = -1;
+    }
+    // Whether a preserved extension is a 32-bit definition follows its
+    // source, which an earlier pass may have seen in another state.
+    x->defs[k].narrow = narrow;
+    if (x->collect) {
+        struct ext_def *d = &x->defs[k];
+        d->src[0] = base.state >= XS_DEF32 ? (int32_t)base.def : -1;
+        d->src[1] = index.state >= XS_DEF32 ? (int32_t)index.def : -1;
+    }
+    r.state = narrow ? XS_DEF32 : XS_DEF;
+    r.def = (uint32_t)k;
+    return r;
+}
+
+// A read of `width` bits of a value in state r.
+static void ext_read(armlint_extend *x, struct ext_reg r, unsigned width,
+                     unsigned kind, unsigned flags, uint64_t addr,
+                     const struct ext_insn *e)
+{
+    if (!x->collect || r.state < XS_DEF32) {
+        return;
+    }
+    struct ext_def *d = &x->defs[r.def];
+    if (width == 32) {
+        if ((flags & XR_SBOUND) != 0) {
+            d->sbound = true;
+        }
+        if ((flags & XR_SEXT) != 0 && !d->sext) {
+            d->sext = true;
+            d->sext_addr = addr;
+            d->sext_name = e->mnem;
+        }
+        if (!d->r32) {
+            d->r32 = true;
+            d->r32_addr = addr;
+            d->r32_name = e->mnem;
+        }
+        if ((e->flags & XI_CMP) != 0 && !d->cmp32) {
+            d->cmp32 = true;
+            d->cmp32_addr = addr;
+        }
+        return;
+    }
+    if ((flags & XR_NEUTRAL) != 0) {
+        return;
+    }
+    if ((e->flags & XI_BOUND) != 0) {
+        d->cmp64 = true;
+    }
+    if (!d->wide[kind]) {
+        d->wide[kind] = true;
+        d->wide_addr[kind] = addr;
+        d->wide_name[kind] = e->mnem;
+    }
+}
+
+static struct ext_reg ext_state_of(const struct ext_regs *s, unsigned reg)
+{
+    if (reg >= EXT_GPRS) {
+        return (struct ext_reg) {XS_ZERO, 0};
+    }
+    return s->regs[reg];
+}
+
+// The transfer function of one instruction over x->cur.
+static void ext_step(armlint_extend *x, const struct ext_insn *e,
+                     uint64_t addr, size_t inst)
+{
+    struct ext_regs *s = &x->cur;
+    if ((e->flags & XI_BAD) != 0) {
+        return;
+    }
+    // Reads, before this instruction's own writes.
+    for (unsigned i = 0; i < e->nreads; i++) {
+        const struct ext_op *o = &e->reads[i];
+        ext_read(x, s->regs[o->reg], o->width, o->kind, o->flags, addr, e);
+    }
+    if (e->sp_how == XSP_MOVE && e->sp_delta < 0) {
+        s->pushed = true;
+    }
+    if (e->sp_how == XSP_MOVE && e->sp_pre) {
+        ext_sp_move(s, e->sp_delta);
+    }
+    // The frame slots: a 64-bit store fills one, a 64-bit load reads it
+    // back, and a 32-bit load reads its low half.
+    struct ext_reg loaded[2] = {{XS_UNKNOWN, 0}, {XS_UNKNOWN, 0}};
+    bool found[2] = {false, false};
+    if (e->mem_base != 0 && e->mem_any && e->mem_store) {
+        ext_slot_drop_base(s, e->mem_base);
+    }
+    if (e->mem_base != 0) {
+        for (unsigned k = 0; k < e->mem_n; k++) {
+            int32_t disp = e->mem_disp + (int32_t)(k * e->mem_len);
+            if (e->mem_store) {
+                ext_slot_clobber(s, e->mem_base, disp, e->mem_len);
+                if (e->mem_x) {
+                    struct ext_reg r = ext_state_of(s, e->mem_rt[k]);
+                    if (r.state != XS_UNKNOWN) {
+                        ext_slot_put(s, e->mem_base, disp, r);
+                    }
+                }
+                continue;
+            }
+            struct ext_slot *sl = ext_slot_find(s, e->mem_base, disp);
+            if (sl == NULL) {
+                continue;
+            }
+            if (e->mem_x) {
+                loaded[k] = sl->r;
+                found[k] = true;
+            } else if (e->mem_len == 4) {
+                ext_read(x, sl->r, 32, XW_ARITH,
+                         e->mem_sext ? XR_SEXT : 0, addr, e);
+            }
+        }
+    }
+    // Writes: every new state from the old ones, then all at once.
+    struct ext_reg next[3];
+    for (unsigned i = 0; i < e->nwrites; i++) {
+        const struct ext_write *w = &e->writes[i];
+        struct ext_reg a = ext_state_of(s, w->src);
+        struct ext_reg b = ext_state_of(s, w->src2);
+        struct ext_reg none = {XS_UNKNOWN, 0};
+        struct ext_reg r = none;
+        switch (w->how) {
+        case XH_W:
+            r = ext_new_def(x, inst, i, addr, e, true, none, none);
+            break;
+        case XH_COPY32:
+            if (a.state == XS_ZERO || a.state == XS_DEFINED
+                    || a.state == XS_DEF32) {
+                r = a;
+            } else {
+                r = ext_new_def(x, inst, i, addr, e, true, none, none);
+            }
+            break;
+        case XH_ZERO:
+            r.state = XS_ZERO;
+            break;
+        case XH_DEFINED:
+            r.state = XS_DEFINED;
+            break;
+        case XH_DEF:
+            r = ext_new_def(x, inst, i, addr, e, false,
+                            w->src < EXT_GPRS ? a : none,
+                            w->src2 < EXT_GPRS ? b : none);
+            break;
+        case XH_COPY:
+            r = a;
+            break;
+        case XH_KEEP:
+            if (a.state == XS_ZERO || a.state == XS_DEFINED) {
+                r.state = XS_DEFINED;
+            } else {
+                r = ext_new_def(x, inst, i, addr, e, a.state == XS_DEF32,
+                                a, none);
+            }
+            break;
+        case XH_SELECT:
+            r = a;
+            ext_meet_reg(&r, b);
+            break;
+        case XH_LOAD:
+            // A reload of a slot this scan lost is not a producer: the
+            // value's is whatever stored it.
+            if (e->mem_base == 0) {
+                r = ext_new_def(x, inst, i, addr, e, false, none, none);
+            } else if (found[w->src]) {
+                r = loaded[w->src];
+            }
+            break;
+        default:
+            break;
+        }
+        next[i] = r;
+    }
+    for (unsigned i = 0; i < e->nwrites; i++) {
+        s->regs[e->writes[i].reg] = next[i];
+        if (e->writes[i].reg == 29) {
+            ext_slot_drop_base(s, 2);
+        }
+    }
+    if (e->sp_how == XSP_MOVE && !e->sp_pre) {
+        ext_sp_move(s, e->sp_delta);
+    } else if (e->sp_how == XSP_RESET) {
+        ext_slot_drop_base(s, 1);
+    }
+    for (uint32_t m = e->clobber; m != 0; m &= m - 1) {
+        unsigned g = (unsigned)__builtin_ctz(m);
+        if (g < EXT_GPRS) {
+            s->regs[g].state = XS_UNKNOWN;
+            if (g == 29) {
+                ext_slot_drop_base(s, 2);
+            }
+        }
+    }
+    // A callee may leave anything in a register it need not preserve;
+    // without the procedure call standard that is every register. The
+    // frame slots of this function are its own, but a JIT's callee
+    // pops the arguments pushed for it, which leaves sp this scan
+    // cannot say where.
+    if ((e->flags & XI_CALL) != 0) {
+        bool std = (x->features & ARMLINT_FEATURE_AAPCS64) != 0;
+        for (int g = 0; g < EXT_GPRS; g++) {
+            if (!std || g < 19 || g == 30) {
+                s->regs[g].state = XS_UNKNOWN;
+            }
+        }
+        if (s->pushed && (x->features & (ARMLINT_FEATURE_V8POOL
+                                         | ARMLINT_FEATURE_SPIDERMONKEY))
+                != 0) {
+            ext_slot_drop_base(s, 1);
+        }
+    }
+}
+
+static void ext_record(armlint_extend *x, unsigned kind,
+                       const struct ext_def *d, unsigned w)
+{
+    x->count[kind]++;
+    size_t p = 0;
+    while (p < x->nproducers && x->producers[p].name != d->name) {
+        p++;
+    }
+    if (p == x->nproducers && p < EXT_NAMES) {
+        x->producers[p].name = d->name;
+        x->nproducers++;
+    }
+    if (p < EXT_NAMES) {
+        x->producers[p].count[kind]++;
+    }
+    if (x->nfindings == x->capfindings) {
+        size_t cap = x->capfindings ? 2 * x->capfindings : 64;
+        armlint_extend_finding *f = realloc(x->findings, cap * sizeof(*f));
+        if (f == NULL) {
+            return;
+        }
+        x->findings = f;
+        x->capfindings = cap;
+    }
+    armlint_extend_finding *f = &x->findings[x->nfindings++];
+    f->kind = kind;
+    f->def_addr = d->addr;
+    f->def_name = d->name;
+    if (kind == ARMLINT_EXTEND_SIGNED) {
+        f->narrow_addr = d->sext_addr;
+        f->narrow_name = d->sext_name;
+    } else if (kind == ARMLINT_EXTEND_CHECKED) {
+        f->narrow_addr = d->cmp32_addr;
+        f->narrow_name = "cmp";
+    } else {
+        f->narrow_addr = d->r32_addr;
+        f->narrow_name = d->r32_name;
+    }
+    f->wide_addr = d->wide_addr[w];
+    f->wide_name = d->wide_name[w];
+    if (x->func != NULL && x->func_copy == NULL) {
+        if (x->nnames == x->capnames) {
+            size_t cap = x->capnames ? 2 * x->capnames : 64;
+            char **names = realloc(x->names, cap * sizeof(*names));
+            if (names != NULL) {
+                x->names = names;
+                x->capnames = cap;
+            }
+        }
+        if (x->nnames < x->capnames) {
+            size_t len = strlen(x->func) + 1;
+            x->func_copy = malloc(len);
+            if (x->func_copy != NULL) {
+                memcpy(x->func_copy, x->func, len);
+                x->names[x->nnames++] = x->func_copy;
+            }
+        }
+    }
+    f->func = x->func_copy;
+    f->func_off = d->addr - x->func_addr;
+}
+
+// Judge every definition the region made, then forget them.
+static void ext_judge(armlint_extend *x)
+{
+    // An address formed by an ADD or a shift is an address its sources
+    // flow into: the base and index of a memory operand A64 cannot
+    // encode in one instruction.
+    for (int round = 0; round < 4; round++) {
+        bool changed = false;
+        for (size_t i = 0; i < x->ndefs; i++) {
+            const struct ext_def *d = &x->defs[i];
+            if (!d->wide[XW_INDEX] && !d->wide[XW_BASE]) {
+                continue;
+            }
+            for (unsigned k = 0; k < 2; k++) {
+                if (d->src[k] < 0 || (size_t)d->src[k] == i) {
+                    continue;
+                }
+                struct ext_def *sd = &x->defs[d->src[k]];
+                unsigned w = k == 0 ? XW_BASE : XW_INDEX;
+                if (!sd->wide[w]) {
+                    sd->wide[w] = true;
+                    sd->wide_addr[w] = d->addr;
+                    sd->wide_name[w] = d->name;
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+    for (size_t i = 0; i < x->ndefs; i++) {
+        const struct ext_def *d = &x->defs[i];
+        if (d->narrow) {
+            x->defs32++;
+            if (d->sext && !d->sbound
+                    && (d->wide[XW_INDEX] || d->wide[XW_BASE])) {
+                ext_record(x, ARMLINT_EXTEND_SIGNED, d,
+                           d->wide[XW_INDEX] ? XW_INDEX : XW_BASE);
+            }
+            continue;
+        }
+        x->defs64++;
+        if (!d->r32) {
+            continue;
+        }
+        // A 64-bit compare of the same value is a range check that did
+        // see the upper half (the int64 index a double converts to,
+        // checked against a bound before its low half is compared to a
+        // length).
+        if (d->cmp32 && !d->cmp64 && d->wide[XW_INDEX]) {
+            ext_record(x, ARMLINT_EXTEND_CHECKED, d, XW_INDEX);
+        } else if (d->wide[XW_INDEX]) {
+            ext_record(x, ARMLINT_EXTEND_INDEX, d, XW_INDEX);
+        } else if (d->wide[XW_BASE]) {
+            ext_record(x, ARMLINT_EXTEND_BASE, d, XW_BASE);
+        } else if (d->wide[XW_ARITH]) {
+            ext_record(x, ARMLINT_EXTEND_ARITH, d, XW_ARITH);
+        }
+    }
+    x->ndefs = 0;
+}
+
+// Analyze the n words at code as one control-flow graph: decode them,
+// split them into blocks, iterate to a fixpoint, record, judge.
+static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
+                       const uint8_t *code, size_t n, uint64_t vaddr)
+{
+    struct ext_insn *dec = malloc(n * sizeof(*dec));
+    uint8_t *lead = calloc(n, 1);       // 1 leader, 2 entered unknown
+    int32_t *target = malloc(n * sizeof(*target));
+    uint32_t *blk_of = malloc(n * sizeof(*blk_of));
+    x->def_at = malloc(3 * n * sizeof(*x->def_at));
+    size_t *start = NULL, *succ = NULL;
+    uint32_t *npred = NULL;
+    struct ext_regs *in = NULL;
+    bool *valid = NULL;
+    if (dec == NULL || lead == NULL || target == NULL || blk_of == NULL
+            || x->def_at == NULL) {
+        goto out;
+    }
+    for (size_t i = 0; i < n; ) {
+        size_t pool = v8pool_skip_bytes(x->features, code + 4 * i,
+                                        4 * (n - i)) / 4;
+        if (pool != 0) {
+            for (size_t j = i; j < i + pool; j++) {
+                memset(&dec[j], 0, sizeof(dec[j]));
+                dec[j].flags = XI_BAD | XI_BRANCH | XI_NOFALL;
+            }
+            x->skipped += pool;
+            i += pool;
+            continue;
+        }
+        ext_decode(handle, scratch, code + 4 * i, vaddr + 4 * i,
+                   x->features, &dec[i]);
+        if ((dec[i].flags & XI_BAD) != 0) {
+            x->skipped++;
+        } else {
+            x->instructions++;
+        }
+        i++;
+    }
+    // Leaders: the entry, what follows a branch, a landing pad, and
+    // the targets of direct branches and of ADR.
+    lead[0] = 2;
+    for (size_t i = 0; i < n; i++) {
+        x->def_at[3 * i] = x->def_at[3 * i + 1] = x->def_at[3 * i + 2] = -1;
+        target[i] = -1;
+        uint32_t op = dec[i].word;
+        if ((dec[i].flags & XI_LANDING) != 0) {
+            lead[i] = 2;
+        }
+        if (i + 1 < n && (dec[i].flags & XI_BRANCH) != 0) {
+            lead[i + 1] |= (dec[i].flags & XI_BAD) != 0 ? 2 : 1;
+        }
+        if ((dec[i].flags & XI_BAD) != 0) {
+            continue;
+        }
+        if ((op & 0x9F000000u) == 0x10000000u) {
+            int32_t imm21 = (int32_t)((((op >> 5) & 0x7FFFFu) << 2)
+                                      | ((op >> 29) & 3u));
+            imm21 = (imm21 ^ 0x100000) - 0x100000;
+            int64_t t = (int64_t)(4 * i) + imm21;
+            if ((imm21 & 3) == 0 && t >= 0 && (uint64_t)t < 4 * n) {
+                lead[t / 4] = 2;
+            }
+            continue;
+        }
+        if ((dec[i].flags & XI_BRANCH) == 0
+                || (dec[i].flags & XI_CALL) != 0) {
+            continue;
+        }
+        bool linking, unconditional;
+        int64_t t = word_branch_target(op, 4 * i, 4 * n, &linking,
+                                       &unconditional);
+        if (t >= 0) {
+            target[i] = (int32_t)(t / 4);
+            lead[t / 4] |= 1;
+        }
+    }
+    size_t nb = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (lead[i] != 0) {
+            nb++;
+        }
+        blk_of[i] = (uint32_t)(nb - 1);
+    }
+    start = malloc((nb + 1) * sizeof(*start));
+    succ = malloc(2 * nb * sizeof(*succ));
+    npred = calloc(nb, sizeof(*npred));
+    in = malloc(nb * sizeof(*in));
+    valid = calloc(nb, sizeof(*valid));
+    if (start == NULL || succ == NULL || npred == NULL || in == NULL
+            || valid == NULL) {
+        goto out;
+    }
+    for (size_t i = 0, b = 0; i < n; i++) {
+        if (lead[i] != 0) {
+            start[b++] = i;
+        }
+    }
+    start[nb] = n;
+    for (size_t b = 0; b < nb; b++) {
+        size_t li = start[b + 1] - 1;
+        succ[2 * b] = succ[2 * b + 1] = SIZE_MAX;
+        if (b + 1 < nb && (dec[li].flags & XI_NOFALL) == 0) {
+            succ[2 * b] = b + 1;
+            npred[b + 1]++;
+        }
+        if (target[li] >= 0) {
+            succ[2 * b + 1] = blk_of[target[li]];
+            npred[succ[2 * b + 1]]++;
+        }
+    }
+    // Entries nothing direct reaches, and those an indirect branch
+    // may, start unknown.
+    for (size_t b = 0; b < nb; b++) {
+        if (npred[b] == 0 || lead[start[b]] == 2) {
+            ext_reset(&in[b]);
+            valid[b] = true;
+        }
+    }
+    for (int pass = 0; pass <= EXT_PASSES; pass++) {
+        bool changed = false;
+        x->collect = pass == EXT_PASSES;
+        for (size_t b = 0; b < nb; b++) {
+            if (!valid[b]) {
+                continue;
+            }
+            x->cur = in[b];
+            x->cur.pushed = false;
+            for (size_t i = start[b]; i < start[b + 1]; i++) {
+                ext_step(x, &dec[i], vaddr + 4 * i, i);
+            }
+            for (int k = 0; k < 2; k++) {
+                size_t sb = succ[2 * b + k];
+                if (sb == SIZE_MAX) {
+                    continue;
+                }
+                if (!valid[sb]) {
+                    in[sb] = x->cur;
+                    valid[sb] = true;
+                    changed = true;
+                } else {
+                    changed |= ext_meet(&in[sb], &x->cur);
+                }
+            }
+        }
+        // Converged: jump to the recording pass.
+        if (!changed && pass < EXT_PASSES) {
+            pass = EXT_PASSES - 1;
+        }
+    }
+    x->collect = false;
+    ext_judge(x);
+out:
+    free(start);
+    free(succ);
+    free(npred);
+    free(in);
+    free(valid);
+    free(dec);
+    free(lead);
+    free(target);
+    free(blk_of);
+    free(x->def_at);
+    x->def_at = NULL;
+    x->ndefs = 0;
+}
+
+void armlint_extend_scan(armlint_extend *extend, csh handle,
+                         const uint8_t *inst, size_t len,
+                         uint64_t base_addr, unsigned features,
+                         const armlint_symbol *symbols, size_t nsymbols)
+{
+    if (extend == NULL || inst == NULL) {
+        return;
+    }
+    cs_insn *scratch = cs_malloc(handle);
+    if (scratch == NULL) {
+        return;
+    }
+    extend->features = features;
+    // Each function is its own graph; a range with no symbols is cut
+    // into pieces of EXT_REGION_MAX.
+    span_iter it;
+    span_iter_init(&it, symbols, nsymbols, base_addr, len & ~(size_t)3);
+    size_t start, end;
+    const char *name;
+    while (span_iter_next(&it, &start, &end, &name)) {
+        extend->func = name;
+        extend->func_copy = NULL;
+        extend->func_addr = base_addr + start;
+        while (start < end) {
+            size_t piece = end - start;
+            if (piece > EXT_REGION_MAX) {
+                piece = EXT_REGION_MAX;
+            }
+            ext_region(extend, handle, scratch, inst + start, piece / 4,
+                       base_addr + start);
+            start += piece;
+        }
+    }
+    extend->func = NULL;
+    cs_free(scratch, 1);
+}
+
+static const char *const ext_kind_names[EXT_KINDS] = {
+    "checked", "index", "base", "arith", "signed",
+};
+
+int armlint_extend_print(const armlint_extend *extend, bool verbose)
+{
+    if (extend == NULL) {
+        return 0;
+    }
+    const armlint_extend *x = extend;
+    static const char *const what[EXT_KINDS] = {
+        "64-bit write compared as 32 bits and used as a 64-bit address index",
+        "64-bit write read as 32 bits and as a 64-bit address index",
+        "64-bit write read as 32 bits and as a 64-bit address base",
+        "64-bit write read as 32 bits and as a 64-bit operand",
+        "32-bit write read sign-extended and as a 64-bit address",
+    };
+    printf("extension audit: %" PRIu64 " instructions, %" PRIu64
+        " undecodable words skipped\n", x->instructions, x->skipped);
+    printf("  definitions tracked: %" PRIu64 " 64-bit, %" PRIu64
+        " 32-bit\n", x->defs64, x->defs32);
+    for (unsigned k = 0; k < EXT_KINDS; k++) {
+        printf("  %-8s %7zu  %s\n", ext_kind_names[k], x->count[k], what[k]);
+        // The producers behind most of the kind, by descending count
+        // and then by name.
+        size_t last = SIZE_MAX;
+        const char *last_name = NULL;
+        for (int shown = 0; shown < 6; shown++) {
+            const struct ext_tally *best = NULL;
+            for (size_t p = 0; p < x->nproducers; p++) {
+                const struct ext_tally *t = &x->producers[p];
+                size_t c = t->count[k];
+                if (c == 0) {
+                    continue;
+                }
+                bool below = c < last || (c == last && last_name != NULL
+                    && strcmp(t->name, last_name) > 0);
+                if (!below) {
+                    continue;
+                }
+                if (best == NULL || c > best->count[k]
+                        || (c == best->count[k]
+                            && strcmp(t->name, best->name) < 0)) {
+                    best = t;
+                }
+            }
+            if (best == NULL) {
+                break;
+            }
+            printf("             %7zu  from %s\n", best->count[k],
+                best->name);
+            last = best->count[k];
+            last_name = best->name;
+        }
+    }
+    if (verbose) {
+        for (size_t i = 0; i < x->nfindings; i++) {
+            const armlint_extend_finding *f = &x->findings[i];
+            printf("  %-8s def %#" PRIx64 " %-8s", ext_kind_names[f->kind],
+                f->def_addr, f->def_name);
+            printf(" %s %#" PRIx64 " %-6s",
+                f->kind == ARMLINT_EXTEND_SIGNED ? "sext" : "r32",
+                f->narrow_addr, f->narrow_name);
+            printf(" r64 %#" PRIx64 " %-6s", f->wide_addr, f->wide_name);
+            if (f->func != NULL) {
+                printf(" %s+%#" PRIx64, f->func, f->func_off);
+            }
+            printf("\n");
+        }
+    }
+    size_t checked = x->count[ARMLINT_EXTEND_CHECKED];
+    return checked > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)checked;
+}

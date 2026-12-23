@@ -196,7 +196,7 @@ expect_err 'mutually exclusive'
 # Every option has a long name, which spells the same run as its
 # letter, with the value as the next argument or joined by '='.
 for pair in -v:--verbose -A:--all-bytes -i:--isa -r:--registers \
-        -d:--duplicates \
+        -z:--extensions -d:--duplicates \
         -c:--constants -l:--literals -b:--bti -k:--linkage '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
@@ -221,6 +221,7 @@ run 0 --help
 expect '^  -c, --constants'
 expect '^  -l, --literals'
 expect '^  -r, --registers'
+expect '^  -z, --extensions'
 run 0 -h
 expect 'usage:'
 run 2
@@ -999,6 +1000,53 @@ expect '^register census: 2 instructions, '
 # A relocated call still names its registers.
 run 0 -r reloc.o
 expect '^  implicit x30: 1 calls write it '
+
+# -z replaces the lint scan with the extension audit. A 64-bit
+# truncation compared at 32 bits and used as a 64-bit index is the
+# finding that sets the exit status; the same code truncating at 32
+# bits is clean.
+cat >"$T/ext.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:
+    fcvtzs x1, d0
+    cmp w1, w2
+    b.hs 1f
+    ldr w0, [x0, x1, lsl #2]
+1:  ret
+    .size f, . - f
+EOF
+cat >"$T/extok.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:
+    fcvtzs w1, d0
+    cmp w1, w2
+    b.hs 1f
+    ldr w0, [x0, x1, lsl #2]
+1:  ret
+    .size f, . - f
+EOF
+assemble ext
+assemble extok
+echo "extension audit:"
+run 1 -z ext.o
+expect '^extension audit: 5 instructions, 0 undecodable words skipped$'
+expect '^  checked +1  64-bit write compared as 32 bits'
+expect '^ +1  from fcvtzs$'
+reject 'optimization opportunities'
+reject ' def 0x'
+run 1 -z -v ext.o
+expect '^  checked  def 0 fcvtzs +r32 0x4 cmp +r64 0xc ldr +f\+0$'
+run 0 -z extok.o
+expect '^  checked +0  '
+# Beside the censuses, which come first.
+run 1 -i -r -z ext.o
+expect '^ISA census: '
+expect '^register census: '
+expect '^extension audit: '
 
 # Several files: each gets the report it would get alone under a
 # ==> FILE <== heading, the run closes with the findings of all of them

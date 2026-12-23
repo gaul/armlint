@@ -100,7 +100,7 @@ fi
 
 # --json owns stdout, so the reports that would interleave with it are
 # refused rather than silently dropped, and nothing is written.
-for flag in -v -i -r -d -c -l -k; do
+for flag in -v -i -r -z -d -c -l -k; do
     set +e
     (cd "$T" && "$ROOT/armlint" --json "$flag" fixture.o) >"$T/combo.out" 2>"$T/combo.err"
     rc=$?

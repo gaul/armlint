@@ -5188,6 +5188,91 @@ uint64_t armlint_registers_implicit(const armlint_registers *registers,
 uint64_t armlint_registers_stack(const armlint_registers *registers,
                                  bool fp, bool loads);
 
+// === Extension audit ===
+//
+// A 32-bit write zeroes bits 63:32 of its register; a 64-bit write
+// promises nothing about them. A code generator that drops an
+// extension because it believes a producer left the upper half clean
+// -- and is wrong, as with a 64-bit FCVTZS truncating a double --
+// leaves an index whose bounds check, made at 32 bits, never saw the
+// bits a 64-bit address uses. Nothing in the machine code says which
+// width a value "is", so the audit (the driver's -z) infers it from
+// the readers and reports the definitions whose readers disagree:
+//
+//   * a 64-bit write read both as 32 bits (a W operand, a UXTW or
+//     SXTW operand, a 32-bit store) and as 64 bits, worst first:
+//     compared as 32 bits and used as a 64-bit address index with no
+//     64-bit compare of it anywhere, then any index, base or operand;
+//   * a 32-bit write read both sign-extended (SXTW, an SXTW operand)
+//     and as the base or index of a 64-bit address, which takes it
+//     zero-extended: the two differ once bit 31 is set.
+//
+// A heuristic with false positives, unlike the lint scan. Definitions
+// flow through each function's control-flow graph (direct branches
+// and fall-through; a BTI landing pad, an ADR target or anything no
+// direct edge reaches starts unknown), through 64-bit register
+// copies, CSEL, and spills to and reloads from sp- and x29-based
+// slots, and meet at joins by "may": the phi of a zero-extended value
+// and a 64-bit truncation is the shape selectors get wrong. A64
+// cannot always put a base and an index in one memory operand, so an
+// address formed by ADD or a shift counts as an address for what it
+// was formed from. A call forgets every register, or under
+// ARMLINT_FEATURE_AAPCS64 those the standard does not preserve.
+// Compiled C and C++ report widened induction variables, which the
+// compiler proved safe; JIT code is where the audit is quiet enough
+// to read, and a before/after diff of a code generator change is
+// where it is most useful. Opaque; created and destroyed by the
+// caller.
+typedef struct armlint_extend armlint_extend;
+
+enum {
+    ARMLINT_EXTEND_CHECKED,     // compared as 32 bits (a bounds check
+                                // that misses the upper half) and used
+                                // as a 64-bit index
+    ARMLINT_EXTEND_INDEX,       // read as 32 bits and as a 64-bit index
+    ARMLINT_EXTEND_BASE,        // read as 32 bits and as a 64-bit base
+    ARMLINT_EXTEND_ARITH,       // read as 32 bits and as another
+                                // 64-bit operand
+    ARMLINT_EXTEND_SIGNED,      // a 32-bit write read sign-extended
+                                // and as a 64-bit address
+};
+
+typedef struct {
+    unsigned kind;
+    uint64_t def_addr;
+    const char *def_name;       // the producer's mnemonic, coarsely
+    uint64_t narrow_addr;       // the first 32-bit (or sign-extending)
+    const char *narrow_name;    // read
+    uint64_t wide_addr;         // the first 64-bit read of the kind
+    const char *wide_name;
+    const char *func;           // the function holding the definition,
+    uint64_t func_off;          // or NULL, and the offset within it
+} armlint_extend_finding;
+
+armlint_extend *armlint_extend_create(void);
+void armlint_extend_destroy(armlint_extend *extend);
+
+// Audit inst[0..len) at base_addr. Each function symbols/nsymbols
+// delimit (sorted by ascending vaddr with no duplicates; NULL/0 for
+// none) is analyzed as its own graph, and its findings carry a copy of
+// its name. Under ARMLINT_FEATURE_V8POOL a
+// constant pool is stepped over. May be called once per range.
+void armlint_extend_scan(armlint_extend *extend, csh handle,
+                         const uint8_t *inst, size_t len,
+                         uint64_t base_addr, unsigned features,
+                         const armlint_symbol *symbols, size_t nsymbols);
+
+uint64_t armlint_extend_instructions(const armlint_extend *extend);
+uint64_t armlint_extend_skipped(const armlint_extend *extend);
+size_t armlint_extend_count(const armlint_extend *extend, unsigned kind);
+const armlint_extend_finding *armlint_extend_findings(
+    const armlint_extend *extend, size_t *count);
+
+// Print the counts and the producers behind each kind; verbose lists
+// every finding. Returns the checked findings, the ones that bear on
+// the exit status.
+int armlint_extend_print(const armlint_extend *extend, bool verbose);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

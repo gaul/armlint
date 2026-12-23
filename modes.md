@@ -555,6 +555,148 @@ Limitations:
 * A store through sp of a callee-saved register is not proven to be a
   prologue save.
 
+## Extension audit (`-z`, `--extensions`)
+
+A 32-bit write zeroes bits 63:32 of its register; a 64-bit write
+promises nothing about them. A JIT instruction selector that drops a
+zero-extension because it believes a producer left the upper half
+clear -- and is wrong, as with a 64-bit `fcvtzs` truncating a double --
+leaves an index whose bounds check, made at 32 bits, never saw the
+bits a 64-bit address uses. Nothing in the machine code says which
+width a value "is", so `armlint -z` infers it from the readers and
+reports the definitions whose readers disagree. It is x86lint's `-z`
+with one kind added, and it replaces the lint scan.
+
+| Kind | The definition | Its readers |
+| --- | --- | --- |
+| `checked` | a 64-bit write | compared as 32 bits and used as a 64-bit address index, with no 64-bit compare of it anywhere |
+| `index` | a 64-bit write | read as 32 bits and as a 64-bit address index |
+| `base` | a 64-bit write | read as 32 bits and as a 64-bit address base |
+| `arith` | a 64-bit write | read as 32 bits and as another 64-bit operand |
+| `signed` | a 32-bit write | sign-extended by one reader (`sxtw`, an `sxtw` operand, `smull`) and used by another as the base or index of a 64-bit address, which takes it zero-extended |
+
+A 32-bit read is a W operand, a `uxtw` or `sxtw` operand, a bitfield
+extract of the low half, or a 32-bit store. The `signed` kind is the
+one x86lint does not have: the two readers differ once bit 31 is set.
+Only `checked` findings set the exit status.
+
+```console
+$ ./armlint -z -v t.o
+extension audit: 5 instructions, 0 undecodable words skipped
+  definitions tracked: 1 64-bit, 1 32-bit
+  checked        1  64-bit write compared as 32 bits and used as a 64-bit address index
+                   1  from fcvtzs
+  index          0  64-bit write read as 32 bits and as a 64-bit address index
+  base           0  64-bit write read as 32 bits and as a 64-bit address base
+  arith          0  64-bit write read as 32 bits and as a 64-bit operand
+  signed         0  32-bit write read sign-extended and as a 64-bit address
+  checked  def 0 fcvtzs   r32 0x4 cmp    r64 0xc ldr    f+0
+```
+
+Each kind lists the producers behind most of it, and `-v` lists every
+finding: the definition, its first 32-bit (or sign-extending) read and
+its first 64-bit read of the kind, each by address and a coarse
+mnemonic, and the function and offset of the definition.
+
+Unlike the lint scan this is a heuristic with false positives.
+
+* Definitions flow through each function's control-flow graph: direct
+  branches and fall-through. A BTI landing pad, an `adr` target and
+  anything no direct edge reaches start unknown.
+* A definition travels through 64-bit register copies, `csel`, and
+  spills to and reloads from sp- and x29-based slots, pushes and pops
+  included. A reload of a slot the scan lost is unknown, not a new
+  definition.
+* Paths meet by "may": a 64-bit definition on any path wins, because
+  the bug is a phi of a zero-extended value and a 64-bit truncation.
+* Values whose upper half is a function of the lower are not
+  definitions: `sxtw`, the signed loads, a bitfield extract or `ubfiz`
+  of 32 bits or fewer, `and` with a mask below 2^32, a constant, and a
+  small constant step, a shift or a mask of one of those.
+* A64 cannot always put a base and an index in one memory operand, so
+  an address formed by `add` or a shift counts as an address for what
+  it was formed from.
+* A 64-bit compare of the value is a range check that saw the upper
+  half, and makes a `checked` finding an `index` one. A compare of the
+  sign-extended value against a bound (`cmp x2, w0, sxtw`) proves bit
+  31 clear and withdraws a `signed` finding.
+* A call forgets every register; under `-m aapcs64`, those the
+  standard does not preserve.
+* Under `-m v8`, `orr`/`add` of the cage base in x28 is an extension,
+  a 32-bit store says nothing about the width of what it stores (every
+  tagged field is stored that way), and a call that follows a push
+  forgets the sp slots, since the callee pops its arguments.
+
+What it is good for is a before/after diff of a code generator change.
+On V8 (JetStream 3 on a Cortex-X925, 2026-12-18, the sampled code
+objects of a `--perf-prof` dump through `tools/perfjit2elf.py`):
+
+```console
+$ ./armlint -m v8 -z jit.elf | grep -v ' from '
+extension audit: 9873484 instructions, 341612 undecodable words skipped
+  definitions tracked: 1159637 64-bit, 1425182 32-bit
+  checked        7  64-bit write compared as 32 bits and used as a 64-bit address index
+  index         52  64-bit write read as 32 bits and as a 64-bit address index
+  base       10565  64-bit write read as 32 bits and as a 64-bit address base
+  arith       3775  64-bit write read as 32 bits and as a 64-bit operand
+  signed        37  32-bit write read sign-extended and as a 64-bit address
+```
+
+Rewriting every `mov wD, wS` in that dump as `mov xD, xS` -- what a
+selector that elided each explicit zero-extension would emit -- changes
+49,104 instructions and adds 55 `index` findings (29 from `fcvtzs`, 13
+from `smull`, which the report names `smaddl`, and 13 from `add`) and
+330 `arith` ones. At the other sites the audit says nothing: where the
+source is a 32-bit write the elision is correct, and where the scan
+had lost the source it cannot tell. `checked` stays at 7: V8
+bounds-checks these indices with a 64-bit compare, which a wrong upper
+half fails.
+
+The absolute counts are noisier than the diff:
+
+* **`base` and `arith` are mostly tagged values.** With pointer
+  compression a tagged value is compared and Smi-untagged at 32 bits
+  and dereferenced at 64, by design.
+* **None of the 7 `checked` findings was confirmed as a missing
+  extension.** Each reaches its two readers through reloads of frame
+  slots, where the "may" meet keeps a value alive in a slot the
+  allocator has since reused; they were not all traced to the end. A
+  call that does not return (a deoptimization exit) also falls
+  through in this graph.
+* **The `signed` findings that were read sit on a path that looks
+  unreachable.** TurboFan loads a tagged field at 32 bits, untags it
+  as a Smi on one path, and on the other dereferences it without
+  adding the cage base. The same source with a field that can hold a
+  HeapNumber decompresses the load first (checked on a Raspberry Pi
+  5), so the field is presumably known to hold a Smi; that was not
+  confirmed against V8's field representation.
+* **Compiled C and C++ report the counters a compiler widened** to 64
+  bits and compares as the `int` they were declared. Debian 13's
+  binaries on a Raspberry Pi 5:
+
+| Binary | Instructions | `checked` | `index` | `base` | `arith` | `signed` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| libc.so.6 | 293,425 | 10 | 45 | 59 | 358 | 0 |
+| libcrypto.so.3 | 693,387 | 16 | 17 | 24 | 465 | 1 |
+| python3.13 | 805,366 | 19 | 36 | 188 | 867 | 2 |
+| libLLVM.so.19.1 | 13,666,260 | 180 | 632 | 5,801 | 19,349 | 27 |
+| libxul.so | 29,248,757 | 405 | 4,376 | 9,822 | 25,535 | 66 |
+| chromium | 43,674,098 | 147 | 8,768 | 42,805 | 89,494 | 144 |
+
+Limitations:
+
+* Indirect branches have no edges: a jump table's cases start unknown.
+* One definition reaches a register at a join. Where two 64-bit
+  definitions meet, the reads are charged to the earlier one.
+* A function over 256 KB, or a range with no symbols, is cut into
+  pieces of that size, each its own graph.
+* 32-bit spills are not followed: `str w0, [sp, #8]` then
+  `ldr w0, [sp, #8]` is a new 32-bit definition.
+* The audit has not been run on a SpiderMonkey dump, which boxes
+  values in 64 bits and will need its own exemptions, nor built
+  against Capstone 6.
+* It combines with `-i` and `-r` and not with `--json`.
+
 ## Audits (`-a`, `--enable`)
 
 `-a <audit>` (`--enable <audit>`) enables opt-in informational checks
