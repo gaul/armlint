@@ -27435,6 +27435,163 @@ static void test_registers(void)
     armlint_registers_destroy(NULL);
 }
 
+static void test_offsets(void)
+{
+    static const uint32_t words[] = {
+        0xF9400001u,    // ldr x1, [x0]
+        0xF9400401u,    // ldr x1, [x0, #0x8]
+        0xF85F8001u,    // ldur x1, [x0, #-0x8]
+        0xA9410801u,    // ldp x1, x2, [x0, #0x10]
+        0xF8408401u,    // ldr x1, [x0], #0x8
+        0xF8627801u,    // ldr x1, [x0, x2, lsl #3]
+        0x91402008u,    // add x8, x0, #0x8, lsl #12
+        0xF9400901u,    // ldr x1, [x8, #0x10]
+        0xB9402102u,    // ldr w2, [x8, #0x20]
+        0x91402009u,    // add x9, x0, #0x8, lsl #12
+        0xF9400D21u,    // ldr x1, [x9, #0x18]
+        0x91402409u,    // add x9, x0, #0x9, lsl #12
+        0xF9400121u,    // ldr x1, [x9]
+        0x529C591Cu,    // mov w28, #0xe2c8
+        0x72A0003Cu,    // movk w28, #0x1, lsl #16
+        0xF87C6A61u,    // ldr x1, [x19, x28]
+        0x97FFFFF0u,    // bl .
+        0xF87C6A61u,    // ldr x1, [x19, x28]
+        0x9104066Bu,    // add x11, x19, #0x101
+        0xF9400161u,    // ldr x1, [x11]
+        0x9108026Cu,    // add x12, x19, #0x200
+        0xA9400981u,    // ldp x1, x2, [x12]
+        0xD110026Du,    // sub x13, x19, #0x400
+        0xF94001A1u,    // ldr x1, [x13]
+        0x9100426Eu,    // add x14, x19, #0x10
+        0xF94005C1u,    // ldr x1, [x14, #0x8]
+        0x914023EFu,    // add x15, sp, #0x8, lsl #12
+        0xF94005E1u,    // ldr x1, [x15, #0x8]
+        0x90000010u,    // adrp x16, .
+        0x91200210u,    // add x16, x16, #0x800
+        0xF97FFE01u,    // ldr x1, [x16, #0x7ff8]
+        0x91402000u,    // add x0, x0, #0x8, lsl #12
+        0xF9400001u,    // ldr x1, [x0]
+        0x91402288u,    // add x8, x20, #0x8, lsl #12
+        0xAA0103F4u,    // mov x20, x1
+        0xF9400501u,    // ldr x1, [x8, #0x8]
+        0x914022A8u,    // add x8, x21, #0x8, lsl #12
+        0x14000001u,    // b .+4
+        0xF9400501u,    // ldr x1, [x8, #0x8]
+        0xD65F03C0u,    // ret
+    };
+    uint8_t code[sizeof(words) + 4];
+    for (size_t i = 0; i < sizeof(words) / 4; i++) {
+        write_le32(code + 4 * i, words[i]);
+    }
+    write_le32(code + sizeof(words), 0xFFFFFFFFu);  // unallocated
+    armlint_offsets *o = armlint_offsets_create();
+    assert(o != NULL);
+    armlint_offsets_scan(o, g_handle, code, sizeof(code), 0x1000, 0);
+    assert(armlint_offsets_instructions(o) == 40);
+    assert(armlint_offsets_skipped(o) == 1);
+    // Every load by the form of its operand.
+    assert(armlint_offsets_operands(o) == 21);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_ZERO) == 6);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_SCALED) == 9);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_UNSCALED) == 1);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_PAIR) == 1);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_WRITEBACK) == 1);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_REGISTER) == 3);
+    assert(armlint_offsets_form(o, ARMLINT_OFFSET_LITERAL) == 0);
+    // x0 + 0x8000 serves two loads and is formed twice more; the
+    // constant in x28 survives the call and x19 with it. The MOVZ and
+    // MOVK count as two instructions, each ADD and SUB as one.
+    assert(armlint_offsets_sites(o) == 9);
+    assert(armlint_offsets_values(o) == 8);
+    assert(armlint_offsets_formed_by(o) == 8);
+    assert(armlint_offsets_value_sites(o, 0x8010) == 1);
+    assert(armlint_offsets_value_sites(o, 0x8020) == 1);
+    assert(armlint_offsets_value_sites(o, 0x8018) == 1);
+    assert(armlint_offsets_value_sites(o, 0x9000) == 1);
+    assert(armlint_offsets_value_sites(o, 0x1e2c8) == 2);
+    assert(armlint_offsets_value_sites(o, 0x101) == 1);
+    assert(armlint_offsets_value_sites(o, 0x200) == 1);
+    assert(armlint_offsets_value_sites(o, -0x400) == 1);
+    // Not counted: the offset an in-place ADD strides by, one from an
+    // ADRP, one whose root is rewritten before the access, and one
+    // read after a branch target.
+    assert(armlint_offsets_value_sites(o, 0x8000) == 0);
+    assert(armlint_offsets_value_sites(o, 0x8008) == 0);
+    assert(armlint_offsets_value_sites(o, 0x87f8) == 0);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_BELOW) == 1);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_MISALIGNED) == 1);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_PAST) == 6);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_FAR) == 0);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_PAIR_REACH) == 1);
+    // x9 = x0 + 0x8000 while x8 holds it, then x9 = x0 + 0x9000 over
+    // the x9 that reached it.
+    assert(armlint_offsets_reached(o) == 2);
+    // sp + 0x8008 is a frame slot, and x19 + 0x18 fits the load.
+    assert(armlint_offsets_frame_sites(o) == 1);
+    assert(armlint_offsets_within(o) == 1);
+    armlint_offsets_destroy(o);
+
+    // The reach differs by access: 0x1004 is a multiple of a 32-bit
+    // load's size and not of a 64-bit one's, and 16 MiB is past two
+    // ADDs.
+    static const uint32_t reach[] = {
+        0x91000408u,    // add x8, x0, #0x1
+        0x91400508u,    // add x8, x8, #0x1, lsl #12
+        0xB9400501u,    // ldr w1, [x8, #0x4]
+        0xF9400101u,    // ldr x1, [x8]
+        0xD2A02009u,    // mov x9, #0x1000000
+        0xF8696801u,    // ldr x1, [x0, x9]
+        0xD65F03C0u,    // ret
+    };
+    for (size_t i = 0; i < sizeof(reach) / 4; i++) {
+        write_le32(code + 4 * i, reach[i]);
+    }
+    o = armlint_offsets_create();
+    armlint_offsets_scan(o, g_handle, code, sizeof(reach), 0x1000, 0);
+    assert(armlint_offsets_sites(o) == 3);
+    assert(armlint_offsets_value_sites(o, 0x1005) == 1);
+    assert(armlint_offsets_value_sites(o, 0x1001) == 1);
+    assert(armlint_offsets_value_sites(o, 0x1000000) == 1);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_MISALIGNED) == 2);
+    assert(armlint_offsets_reason(o, ARMLINT_OFFSET_FAR) == 1);
+    assert(armlint_offsets_formed_by(o) == 3);
+    armlint_offsets_destroy(o);
+
+    // A V8 constant pool is stepped over, neither tallied nor skipped.
+    static const uint32_t pool[] = {
+        0x5800005Fu,    // ldr xzr, #8: a pool of two words
+        0xF9400401u,
+        0xF9400401u,
+        0xD65F03C0u,    // ret
+    };
+    for (size_t i = 0; i < sizeof(pool) / 4; i++) {
+        write_le32(code + 4 * i, pool[i]);
+    }
+    o = armlint_offsets_create();
+    armlint_offsets_scan(o, g_handle, code, sizeof(pool), 0x1000,
+                         ARMLINT_FEATURE_V8POOL);
+    assert(armlint_offsets_instructions(o) == 1);
+    assert(armlint_offsets_operands(o) == 0);
+    armlint_offsets_destroy(o);
+
+    // NULL is accepted everywhere.
+    armlint_offsets_scan(NULL, g_handle, code, 4, 0, 0);
+    assert(armlint_offsets_instructions(NULL) == 0);
+    assert(armlint_offsets_skipped(NULL) == 0);
+    assert(armlint_offsets_operands(NULL) == 0);
+    assert(armlint_offsets_form(NULL, ARMLINT_OFFSET_ZERO) == 0);
+    assert(armlint_offsets_sites(NULL) == 0);
+    assert(armlint_offsets_values(NULL) == 0);
+    assert(armlint_offsets_formed_by(NULL) == 0);
+    assert(armlint_offsets_value_sites(NULL, 0) == 0);
+    assert(armlint_offsets_reason(NULL, ARMLINT_OFFSET_PAST) == 0);
+    assert(armlint_offsets_frame_sites(NULL) == 0);
+    assert(armlint_offsets_within(NULL) == 0);
+    assert(armlint_offsets_reached(NULL) == 0);
+    armlint_offsets_print(NULL, true);
+    armlint_offsets_destroy(NULL);
+}
+
 static armlint_literals *literals_of(const uint8_t *code, size_t len,
                                      uint64_t base, unsigned features)
 {
@@ -28147,6 +28304,7 @@ int main(void)
     test_constants();
     test_literals();
     test_registers();
+    test_offsets();
     test_extend();
     edit_coverage();
 

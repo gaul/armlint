@@ -555,6 +555,110 @@ Limitations:
 * A store through sp of a callee-saved register is not proven to be a
   prologue save.
 
+## Offset census (`-o`, `--offsets`)
+
+`armlint -o` replaces the lint scan with a census of offsets: which
+addressing form each load and store uses, and the field offsets that no
+form carries, so that an instruction had to form them first. It sweeps
+the same words as `-i` and `-r`, combines with them (`-i -r -o` prints
+all three) and with `-f`.
+
+```console
+$ ./armlint -o librustc_driver.dylib
+offset census: 25974168 instructions, 6971 undecodable words skipped
+  memory operands: 7870950; no offset 1194530, scaled immediate 3882133, unscaled immediate 635620, pair immediate 1657586, pre- or post-indexed 288751, register index 212330, literal 0
+    based on sp or x29: 3768286
+  offsets formed outside the access: 26309 sites carrying 3972 distinct values, formed by 29743 instructions (0.11% of the instructions swept)
+    by what the immediate misses: below -256 338, not a multiple of the access size 6922, past the scaled immediate 17308, 16 MiB and above 25, past a pair's reach 1716
+    by how it was formed: ADD or SUB of an immediate 18061, a constant in a register 8248
+    an earlier base still in a register reaches: 5901 of them
+  from sp or x29, not in the table: 44999 sites formed by 29284 instructions
+  within the access's own immediate: 79903 sites
+  most sites at one offset; the 20 most frequent values carry 53.48% of the sites:
+        sites  value
+         3544  0x1e2c8
+         2912  0x1dec0
+         1889  0x7a3e8
+         1644  0x1e2d8
+          496  0xdc60
+    ...
+    (3952 more distinct values)
+```
+
+x86 pays for a field's distance in displacement bytes, which is what
+x86lint's `-o` counts; A64 pays in instructions. A load or store
+carries an unsigned twelve-bit offset scaled by the access size (up to
+32,760 for a 64-bit access), or a signed nine-bit one unscaled (-256 to
+255), and a pair a signed seven-bit one scaled (-512 to 504 for a pair
+of 64-bit registers). A field outside those costs an `add` of its high
+part, or a `mov` of the whole offset into an index register, at every
+place it is read. That is a property of the structure's layout, and a
+layout change recovers it. The table above is rustc 1.97.1: four
+offsets carry 38% of its sites, `0x1e2c8` read as `mov w28, #0xe2c8;
+movk w28, #0x1, lsl #16; ldr x8, [x27, x28]`.
+
+The first two lines count every load and store with a general memory
+operand by the form it uses. `no offset` is `[xN]` in whichever
+encoding. Exclusive, atomic, tagging and SIMD structure accesses take
+no offset at all and are not memory operands here; a prefetch counts
+as a load.
+
+The rest follows registers through each extended block. A register
+holds *a root plus a known offset* after an `add` or `sub` of an
+immediate to another register, or of a register that holds a
+constant; chains accumulate. An access through such a register, or
+through a constant index, reaches a total offset from the root, and it
+is a site when that total does not fit the access's own immediate:
+
+* **by what the immediate misses**: under -256; inside the scaled
+  form's reach but not a multiple of the access size (a packed or
+  byte-offset field); past the scaled form, which one `add` of a
+  shifted immediate covers up to 16 MiB; beyond that; or outside a
+  pair's much shorter reach, which a compiler pays for to keep the
+  pair.
+* **formed by N instructions**: the `add`, `sub` and move-wide
+  instructions behind the sites, each counted once however many
+  accesses it serves.
+* **an earlier base still in a register reaches**: the sites whose
+  base was formed while another register held a base on the same root
+  that reaches the offset, or was formed over one in the same
+  register. The second instruction was not needed.
+* **from sp or x29**: the same for frame slots, which are a large
+  frame's cost and not a structure's, kept out of the table.
+* **within the access's own immediate**: totals the access could have
+  carried itself. Most are an address that is also used elsewhere; the
+  ones that are not are the lint scan's folds.
+
+A block ends at a branch target, an unconditional branch or a return; a
+conditional branch does not end it, and a call ends only what it
+clobbers, x0 to x18 and x30. A register written, or whose root is
+written, is forgotten. `-v` adds each listed value's first three sites.
+
+On a JIT dump the table is the JIT's own runtime structures.
+SpiderMonkey's Wasm tier over JetStream 3 forms 842,073 offsets with
+941,474 instructions, 2.97% of what it emits. Three offsets from x23,
+its instance register, `0x4a260` to `0x4a278`, are 97,479 of them,
+each access behind its own `add x16, x23, #0x4a, lsl #12`; 291,287
+sites form a base that an earlier one still reaches. Its Baseline tier
+pays 4.24%, spread over 577,766 distinct offsets with no value above
+83 sites, mostly `add x16, x9, #N, lsl #12; ldr x9, [x16, #M]` on a
+pointer loaded just before. Ion pays 0.06%.
+
+Known limits:
+
+* The sweep is linear, so a block entered only through an indirect
+  branch is not seen to start, and a root written on another path is
+  not seen to change.
+* A register advanced in place (`add x0, x0, #imm`) is taken for a
+  stride and not for a field offset, unless it already holds a tracked
+  base.
+* Addresses built on ADR or ADRP are globals and are left out; in a
+  relocatable object their low twelve bits read as 0.
+* A chain's instructions may be counted twice when both the
+  intermediate base and the final one are used for a site.
+* x29 is taken for the frame pointer; code that uses it as a general
+  register has those accesses counted as frame slots.
+
 ## Extension audit (`-z`, `--extensions`)
 
 A 32-bit write zeroes bits 63:32 of its register; a 64-bit write

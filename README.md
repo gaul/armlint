@@ -201,6 +201,7 @@ described in [modes.md](modes.md):
 | [`-k`, `--linkage`](modes.md#linkage-census--k---linkage) | what the link left indirect: calls through the PLT and loads from the GOT, split by whether the binary defines the symbol itself |
 | [`-i`, `--isa`](modes.md#isa-census--i---isa) | every instruction by the extension it requires and the architecture version that mandates it: what the binary was compiled for |
 | [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, by role, width and class in the procedure call standard, and the callee-saved registers it stores and reloads |
+| [`-o`, `--offsets`](modes.md#offset-census--o---offsets) | which addressing form each load and store uses, and the field offsets none carries, by value: what an `add` or a constant had to form first |
 | [`-z`, `--extensions`](modes.md#extension-audit--z---extensions) | definitions whose readers disagree on their width: a 64-bit write read as 32 bits and as a 64-bit address, or a 32-bit write one reader sign-extends and another uses as an address. A heuristic for the zero- and sign-extensions a JIT elided wrongly |
 | [`-a pac`](modes.md#audits--a---enable) | return addresses spilled unsigned and unauthenticated or zero-discriminator indirect branches |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm---enable-imm) | materialized constants that miss their consumer's immediate encoding, by value: the renumbering worklist |
@@ -307,8 +308,8 @@ universal/fat Mach-O) directly:
 
 Every option has a long name and a one-letter alias, and `armlint
 --help` prints the table. The letters shared with x86lint (`-v`, `-A`,
-`-f`, `-i`, `-r`, `-c`, `-m`, `-a` and `--json`) mean the same thing in
-both tools, and so do their long names; `-z` is x86lint's audit too,
+`-f`, `-i`, `-r`, `-o`, `-c`, `-m`, `-a` and `--json`) mean the same
+thing in both tools, and so do their long names; `-z` is x86lint's audit too,
 which spells it `--zext` and has no sign-extension kind. A value follows its option as the
 next argument or joined with `=` (`--function=_main`), and options are
 read wherever they stand among the files.
@@ -322,6 +323,7 @@ read wherever they stand among the files.
 | `-k`, `--linkage` | also count the calls through the PLT and the loads from the GOT (ELF) |
 | `-i`, `--isa` | an ISA census in place of the lint scan |
 | `-r`, `--registers` | a register census in place of the lint scan |
+| `-o`, `--offsets` | an offset census in place of the lint scan |
 | `-z`, `--extensions` | a zero- and sign-extension audit in place of the lint scan (heuristic) |
 | `-d`, `--duplicates` | also report the functions that copy one another |
 | `-c`, `--constants` | also report the constants MOVZ/MOVK chains build |
@@ -436,8 +438,8 @@ when any opportunity is found, 2 on a tool failure (a bad invocation,
 an unreadable or malformed file) -- so armlint can gate a compiler
 test suite and CI can tell a dirty scan from a broken run. With
 several files it is the worst any file earned. `-b` findings set the
-exit status like any other; the `-i` and `-r` censuses and the `-d`,
-`-c` and `-l` reports are informational and never set it.
+exit status like any other; the `-i`, `-r` and `-o` censuses and the
+`-d`, `-c` and `-l` reports are informational and never set it.
 
 ## Design
 

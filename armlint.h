@@ -5274,6 +5274,79 @@ const armlint_extend_finding *armlint_extend_findings(
 // the exit status.
 int armlint_extend_print(const armlint_extend *extend, bool verbose);
 
+// === Offset census ===
+//
+// What a field's distance from its pointer costs (the driver's -o). An
+// A64 load or store carries an unsigned offset of twelve bits scaled
+// by its size, or a signed nine unscaled, and a pair a signed seven
+// scaled; an offset outside those is formed by an earlier ADD or by a
+// constant in an index register. The census tallies the memory
+// operands by form and then the offsets formed outside the access,
+// keyed by value, so that a structure whose hot field sits out of
+// reach shows at the top. Opaque; created and destroyed by the caller.
+typedef struct armlint_offsets armlint_offsets;
+
+armlint_offsets *armlint_offsets_create(void);
+void armlint_offsets_destroy(armlint_offsets *offsets);
+
+// Tally inst[0..len) at base_addr, decoding every word; a word that
+// does not decode is counted as skipped, and under
+// ARMLINT_FEATURE_V8POOL a constant pool is stepped over. May be called
+// once per range: the bases the sweep follows do not outlive a call.
+void armlint_offsets_scan(armlint_offsets *offsets, csh handle,
+                          const uint8_t *inst, size_t len,
+                          uint64_t base_addr, unsigned features);
+
+// Print the census. verbose adds each listed value's first sites.
+void armlint_offsets_print(const armlint_offsets *offsets, bool verbose);
+
+uint64_t armlint_offsets_instructions(const armlint_offsets *offsets);
+uint64_t armlint_offsets_skipped(const armlint_offsets *offsets);
+
+// The loads and stores with a memory operand of the general forms
+// (the exclusive, atomic, tagging and SIMD-structure accesses take no
+// offset and are not among them), and how many use one form.
+enum {
+    ARMLINT_OFFSET_ZERO,        // [xN], whichever encoding
+    ARMLINT_OFFSET_SCALED,      // unsigned, scaled by the access size
+    ARMLINT_OFFSET_UNSCALED,    // signed nine bits
+    ARMLINT_OFFSET_PAIR,        // a pair's signed, scaled seven bits
+    ARMLINT_OFFSET_WRITEBACK,   // pre- or post-indexed
+    ARMLINT_OFFSET_REGISTER,    // a register index
+    ARMLINT_OFFSET_LITERAL,     // PC-relative
+    ARMLINT_OFFSET_FORMS,
+};
+uint64_t armlint_offsets_operands(const armlint_offsets *offsets);
+uint64_t armlint_offsets_form(const armlint_offsets *offsets, unsigned form);
+
+// The accesses whose offset from a register other than sp and x29 was
+// formed outside them and does not fit their own immediate, the
+// distinct offsets among them, and the instructions that formed them.
+uint64_t armlint_offsets_sites(const armlint_offsets *offsets);
+size_t armlint_offsets_values(const armlint_offsets *offsets);
+uint64_t armlint_offsets_formed_by(const armlint_offsets *offsets);
+uint64_t armlint_offsets_value_sites(const armlint_offsets *offsets,
+                                     int64_t value);
+
+// Those sites by what the access's immediate misses.
+enum {
+    ARMLINT_OFFSET_BELOW,       // below -256
+    ARMLINT_OFFSET_MISALIGNED,  // in scaled reach, not a multiple
+    ARMLINT_OFFSET_PAST,        // past the scaled reach, under 16 MiB
+    ARMLINT_OFFSET_FAR,         // 16 MiB and above
+    ARMLINT_OFFSET_PAIR_REACH,  // a pair's seven bits
+    ARMLINT_OFFSET_REASONS,
+};
+uint64_t armlint_offsets_reason(const armlint_offsets *offsets,
+                                unsigned reason);
+
+// The same from sp or x29 (frame slots, kept out of the table), the
+// formed offsets the access's immediate would have carried, and the
+// sites a base formed earlier from the same register still reached.
+uint64_t armlint_offsets_frame_sites(const armlint_offsets *offsets);
+uint64_t armlint_offsets_within(const armlint_offsets *offsets);
+uint64_t armlint_offsets_reached(const armlint_offsets *offsets);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

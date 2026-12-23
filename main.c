@@ -2928,6 +2928,9 @@ static armlint_literals *g_literals = NULL;
 // names, in place of the lint scan, and main prints the register
 // census (after the ISA census, under -i).
 static armlint_registers *g_registers = NULL;
+// -o: an offset census in place of the lint scan, handled like -r.
+static bool g_offsets_on = false;
+static armlint_offsets *g_offsets = NULL;
 // -z: an extension audit in place of the lint scan. g_extend is
 // non-NULL while a file is audited: scan_code hands it every range,
 // and lint_file prints its report.
@@ -3619,6 +3622,27 @@ static int scan_code(FILE *f, const char *path, long base_offset,
                                    vmaddr, features);
         }
     }
+    // So does the offset census. A relocated ADD or access reads as
+    // the offset 0 from an ADRP, which the census leaves out.
+    if (g_offsets != NULL) {
+        if (restricted) {
+            for (size_t k = 0; k < nkeep; k++) {
+                uint64_t start = keep[k].start & ~(uint64_t)3;
+                uint64_t end = (keep[k].end + 3) & ~(uint64_t)3;
+                if (end > aligned) {
+                    end = aligned;
+                }
+                if (start < end) {
+                    armlint_offsets_scan(g_offsets, handle, buf + start,
+                                         end - start, vmaddr + start,
+                                         features);
+                }
+            }
+        } else {
+            armlint_offsets_scan(g_offsets, handle, buf, aligned, vmaddr,
+                                 features);
+        }
+    }
     // So does the extension audit, a function at a time.
     if (g_extend != NULL) {
         if (restricted) {
@@ -3703,7 +3727,8 @@ static int scan_code(FILE *f, const char *path, long base_offset,
                                 g_features, symbols, nsymbols);
         }
         n = 0;
-    } else if (g_registers != NULL || g_extend != NULL) {
+    } else if (g_registers != NULL || g_offsets != NULL
+               || g_extend != NULL) {
         n = 0;
     } else {
         struct json_ctx jctx = { symbols, nsymbols };
@@ -5395,7 +5420,8 @@ out:
 // The command line. Every option has a long name, which is the
 // documented spelling, and a one-letter alias, kept because the
 // letters predate the names and scripts use them. The letters shared
-// with x86lint (-v, -A, -f, -i, -r, -c, -m, -a and --json) mean the same
+// with x86lint (-v, -A, -f, -i, -r, -o, -c, -m, -a and --json) mean the
+// same
 // thing in both tools, so a reader of one report can read the other,
 // and so do the long names. This table is also what --help and a
 // usage error print, so no option can be parsed without being
@@ -5408,6 +5434,7 @@ enum option_id {
     OPT_LINKAGE,
     OPT_ISA,
     OPT_REGISTERS,
+    OPT_OFFSETS,
     OPT_EXTENSIONS,
     OPT_DUPLICATES,
     OPT_CONSTANTS,
@@ -5444,6 +5471,8 @@ static const struct option_spec options[] = {
      "an ISA census in place of the lint scan"},
     {OPT_REGISTERS, "-r", "--registers", NULL,
      "a register census in place of the lint scan"},
+    {OPT_OFFSETS, "-o", "--offsets", NULL,
+     "an offset census in place of the lint scan"},
     {OPT_EXTENSIONS, "-z", "--extensions", NULL,
      "a zero- and sign-extension audit in place of the\n"
      "lint scan (heuristic)"},
@@ -5609,7 +5638,7 @@ static int lint_file(const char *path, bool census, bool registers,
                 "tables\n", path);
             goto out;
         }
-        if (!census && !registers && !g_extensions) {
+        if (!census && !registers && !g_offsets_on && !g_extensions) {
             armlint_summary_set_dedup(g_summary, g_dedup);
         }
     }
@@ -5630,6 +5659,16 @@ static int lint_file(const char *path, bool census, bool registers,
         g_registers = armlint_registers_create();
         if (g_registers == NULL) {
             fprintf(stderr, "%s: failed to allocate the register census\n",
+                path);
+            goto out;
+        }
+    }
+
+    // And the offset census, likewise.
+    if (g_offsets_on) {
+        g_offsets = armlint_offsets_create();
+        if (g_offsets == NULL) {
+            fprintf(stderr, "%s: failed to allocate the offset census\n",
                 path);
             goto out;
         }
@@ -5702,13 +5741,17 @@ static int lint_file(const char *path, bool census, bool registers,
         fprintf(stderr, "%s: -k applies to ELF binaries\n", path);
         goto out;
     }
-    if (census || registers || g_extensions) {
+    if (census || registers || g_offsets_on || g_extensions) {
         armlint_census_print(g_census, g_verbose);
         if (census && g_registers != NULL) {
             printf("\n");
         }
         armlint_registers_print(g_registers, g_verbose);
-        if ((census || registers) && g_extend != NULL) {
+        if ((census || registers) && g_offsets != NULL) {
+            printf("\n");
+        }
+        armlint_offsets_print(g_offsets, g_verbose);
+        if ((census || registers || g_offsets_on) && g_extend != NULL) {
             printf("\n");
         }
         // Its checked findings are the ones that bear on the exit
@@ -5719,7 +5762,7 @@ static int lint_file(const char *path, bool census, bool registers,
                 "%" PRIu64 " bytes\n", g_func, g_func_sites,
                 g_func_sites == 1 ? "" : "s", g_func_bytes);
         }
-        if ((census || g_extend != NULL)
+        if ((census || g_offsets != NULL || g_extend != NULL)
                 && (g_dedup != NULL || g_constants != NULL
                     || g_literals != NULL)) {
             printf("\n");
@@ -5823,6 +5866,8 @@ out:
     g_literals = NULL;
     armlint_registers_destroy(g_registers);
     g_registers = NULL;
+    armlint_offsets_destroy(g_offsets);
+    g_offsets = NULL;
     armlint_extend_destroy(g_extend);
     g_extend = NULL;
     if (capstone_open) {
@@ -5901,6 +5946,10 @@ int main(int argc, char **argv)
             // Which registers the code names, by role, width and
             // class in the procedure call standard.
             registers = true;
+            break;
+        case OPT_OFFSETS:
+            // Which offsets were formed outside their access.
+            g_offsets_on = true;
             break;
         case OPT_EXTENSIONS:
             // Which definitions are read at two widths.
@@ -6048,13 +6097,14 @@ int main(int argc, char **argv)
     }
     // --json owns stdout: --verbose would interleave per-finding text
     // with the document, and the census, --duplicates, --constants,
-    // --literals, --registers, --extensions, --bti and --linkage are
-    // other reports.
+    // --literals, --registers, --offsets, --extensions, --bti and
+    // --linkage are other reports.
     if (g_json && (g_verbose || census || dedup || constants || literals
-                   || registers || g_extensions || g_bti || g_linkage)) {
+                   || registers || g_offsets_on || g_extensions || g_bti
+                   || g_linkage)) {
         fprintf(stderr, "%s: --json cannot be combined with --verbose, "
-            "--isa, --registers, --extensions, --duplicates, --constants, "
-            "--literals, --bti or --linkage\n", argv[0]);
+            "--isa, --registers, --offsets, --extensions, --duplicates, "
+            "--constants, --literals, --bti or --linkage\n", argv[0]);
         return 2;
     }
 
@@ -6076,7 +6126,8 @@ int main(int argc, char **argv)
     // The exit status is the worst any file earned.
     bool many = npaths > 1;
     g_json_many = g_json && many;
-    if (many && !g_json && !census && !registers && !g_extensions) {
+    if (many && !g_json && !census && !registers && !g_offsets_on
+            && !g_extensions) {
         g_total_summary = armlint_summary_create();
     }
     if (g_json_many) {
@@ -6103,7 +6154,8 @@ int main(int argc, char **argv)
     if (g_json_many) {
         printf("\n]\n");
     }
-    if (many && !g_json && !census && !registers && !g_extensions) {
+    if (many && !g_json && !census && !registers && !g_offsets_on
+            && !g_extensions) {
         printf("\n==> %zu files <==\n", npaths);
         armlint_summary_print(g_total_summary);
         printf("%zu optimization opportunities in %zu instructions",

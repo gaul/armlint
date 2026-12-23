@@ -196,7 +196,7 @@ expect_err 'mutually exclusive'
 # Every option has a long name, which spells the same run as its
 # letter, with the value as the next argument or joined by '='.
 for pair in -v:--verbose -A:--all-bytes -i:--isa -r:--registers \
-        -z:--extensions -d:--duplicates \
+        -o:--offsets -z:--extensions -d:--duplicates \
         -c:--constants -l:--literals -b:--bti -k:--linkage '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
@@ -221,6 +221,7 @@ run 0 --help
 expect '^  -c, --constants'
 expect '^  -l, --literals'
 expect '^  -r, --registers'
+expect '^  -o, --offsets'
 expect '^  -z, --extensions'
 run 0 -h
 expect 'usage:'
@@ -1000,6 +1001,45 @@ expect '^register census: 2 instructions, '
 # A relocated call still names its registers.
 run 0 -r reloc.o
 expect '^  implicit x30: 1 calls write it '
+
+# -o: the offset census replaces the lint scan and never sets the exit
+# status. x0 + 0x8010 is past a 64-bit load's scaled immediate and takes
+# an ADD; the second ADD forms a base the first already reaches, and
+# sp + 0x8008 is a frame slot, counted apart.
+cat >"$T/off.s" <<'EOF'
+    .text
+    .globl f
+    .type f, %function
+f:
+    ldr x1, [x0, #8]
+    add x8, x0, #8, lsl #12
+    ldr x1, [x8, #0x10]
+    add x9, x0, #8, lsl #12
+    ldr x2, [x9, #0x10]
+    add x10, sp, #8, lsl #12
+    ldr x3, [x10, #8]
+    ret
+    .size f, . - f
+EOF
+assemble off
+echo "offset census:"
+run 0 -o off.o
+expect '^offset census: 8 instructions, 0 undecodable words skipped$'
+expect '^  memory operands: 4; no offset 0, scaled immediate 4, '
+expect '^  offsets formed outside the access: 2 sites carrying 1 distinct values, formed by 2 instructions \(25\.00% of the instructions swept\)$'
+expect '^    by what the immediate misses: below -256 0, not a multiple of the access size 0, past the scaled immediate 2, '
+expect '^    an earlier base still in a register reaches: 1 of them$'
+expect '^  from sp or x29, not in the table: 1 sites formed by 1 instructions$'
+expect '^ +2  0x8010$'
+reject 'optimization opportunities'
+reject '  at 0x'
+run 0 -o -v off.o
+expect '^ +2  0x8010  at 0x8, 0x10$'
+# Beside the other censuses, after the registers.
+run 0 -i -r -o off.o
+expect '^ISA census: '
+expect '^register census: '
+expect '^offset census: '
 
 # -z replaces the lint scan with the extension audit. A 64-bit
 # truncation compared at 32 bits and used as a 64-bit index is the

@@ -40508,3 +40508,746 @@ int armlint_extend_print(const armlint_extend *extend, bool verbose)
     size_t checked = x->count[ARMLINT_EXTEND_CHECKED];
     return checked > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)checked;
 }
+
+// === Offset census ===
+//
+// x86 pays for a field's distance in displacement bytes; A64 pays in
+// instructions. A load or store carries an unsigned offset of twelve
+// bits scaled by its size, or a signed nine unscaled, and a pair a
+// signed seven scaled: an offset outside those takes an ADD, or a
+// constant in an index register, before the access. The census tallies
+// the memory operands by form, and then the offsets that were formed
+// outside the access, keyed by value.
+//
+// The tracker is a linear sweep within an extended block: a register
+// holds a root register plus a known offset (after ADD or SUB of an
+// immediate, or of a register holding a constant), a constant (after
+// MOVZ, MOVN, MOVK or the ORR alias of MOV), or the address of a
+// global (after ADR or ADRP), until it or its root is written, a call
+// clobbers it, or the block ends at a branch target, an unconditional
+// branch or a return. A conditional branch does not end it.
+
+#define OFF_SAMPLES 3
+#define OFF_TOP 20
+
+enum {
+    OFFK_NONE,
+    OFFK_CONST,
+    OFFK_BASED,
+    OFFK_GLOBAL,
+};
+
+typedef struct {
+    uint8_t kind;
+    uint8_t root;           // BASED: 0..30, or 31 for sp
+    uint8_t ninsns;         // instructions that formed it
+    bool charged;           // those instructions are already counted
+    bool by_const;          // BASED through a constant in a register
+    bool had_prev;          // it replaced a base on the same root, whose
+    int64_t prev;           //   offset was prev
+    int64_t value;          // BASED: the offset; CONST: the value
+    uint64_t seq;           // the instruction that last formed it
+} off_reg;
+
+typedef struct {
+    bool used;
+    int64_t value;
+    uint64_t sites;
+    uint64_t first[OFF_SAMPLES];
+} off_slot;
+
+struct armlint_offsets {
+    uint64_t instructions;
+    uint64_t skipped;
+    uint64_t operands;
+    uint64_t forms[ARMLINT_OFFSET_FORMS];
+    uint64_t frame_operands;        // based on sp or x29
+    uint64_t sites;
+    uint64_t insns;
+    uint64_t reasons[ARMLINT_OFFSET_REASONS];
+    uint64_t by_index;              // sites formed through a constant
+    uint64_t frame_sites;
+    uint64_t frame_insns;
+    uint64_t within;
+    uint64_t reached;
+    off_slot *slots;
+    size_t nslots;                  // a power of two, or 0
+    size_t nvalues;
+    bool failed;                    // the value table could not grow
+    // The sweep's state, reset by every scan.
+    off_reg reg[31];
+    uint64_t seq;
+};
+
+armlint_offsets *armlint_offsets_create(void)
+{
+    return calloc(1, sizeof(armlint_offsets));
+}
+
+void armlint_offsets_destroy(armlint_offsets *offsets)
+{
+    if (offsets != NULL) {
+        free(offsets->slots);
+        free(offsets);
+    }
+}
+
+uint64_t armlint_offsets_instructions(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->instructions : 0;
+}
+
+uint64_t armlint_offsets_skipped(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->skipped : 0;
+}
+
+uint64_t armlint_offsets_operands(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->operands : 0;
+}
+
+uint64_t armlint_offsets_form(const armlint_offsets *offsets, unsigned form)
+{
+    return offsets != NULL && form < ARMLINT_OFFSET_FORMS
+        ? offsets->forms[form] : 0;
+}
+
+uint64_t armlint_offsets_sites(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->sites : 0;
+}
+
+uint64_t armlint_offsets_formed_by(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->insns : 0;
+}
+
+uint64_t armlint_offsets_reason(const armlint_offsets *offsets,
+                                unsigned reason)
+{
+    return offsets != NULL && reason < ARMLINT_OFFSET_REASONS
+        ? offsets->reasons[reason] : 0;
+}
+
+uint64_t armlint_offsets_frame_sites(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->frame_sites : 0;
+}
+
+uint64_t armlint_offsets_within(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->within : 0;
+}
+
+uint64_t armlint_offsets_reached(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->reached : 0;
+}
+
+size_t armlint_offsets_values(const armlint_offsets *offsets)
+{
+    return offsets != NULL ? offsets->nvalues : 0;
+}
+
+static size_t off_hash(int64_t value, size_t nslots)
+{
+    uint64_t h = (uint64_t)value * 0x9E3779B97F4A7C15u;
+    return (size_t)(h >> 32) & (nslots - 1);
+}
+
+static off_slot *off_find(const armlint_offsets *o, int64_t value)
+{
+    if (o->nslots == 0) {
+        return NULL;
+    }
+    size_t i = off_hash(value, o->nslots);
+    while (o->slots[i].used && o->slots[i].value != value) {
+        i = (i + 1) & (o->nslots - 1);
+    }
+    return &o->slots[i];
+}
+
+uint64_t armlint_offsets_value_sites(const armlint_offsets *offsets,
+                                     int64_t value)
+{
+    if (offsets == NULL) {
+        return 0;
+    }
+    const off_slot *s = off_find(offsets, value);
+    return s != NULL && s->used ? s->sites : 0;
+}
+
+static bool off_grow(armlint_offsets *o)
+{
+    size_t n = o->nslots != 0 ? o->nslots * 2 : 256;
+    off_slot *slots = calloc(n, sizeof(*slots));
+    if (slots == NULL) {
+        return false;
+    }
+    off_slot *old = o->slots;
+    size_t nold = o->nslots;
+    o->slots = slots;
+    o->nslots = n;
+    for (size_t i = 0; i < nold; i++) {
+        if (old[i].used) {
+            *off_find(o, old[i].value) = old[i];
+        }
+    }
+    free(old);
+    return true;
+}
+
+static void off_record(armlint_offsets *o, int64_t value, uint64_t addr)
+{
+    if (o->failed) {
+        return;
+    }
+    if ((o->nvalues + 1) * 10 > o->nslots * 7 && !off_grow(o)) {
+        o->failed = true;
+        return;
+    }
+    off_slot *s = off_find(o, value);
+    if (!s->used) {
+        s->used = true;
+        s->value = value;
+        o->nvalues++;
+    }
+    if (s->sites < OFF_SAMPLES) {
+        s->first[s->sites] = addr;
+    }
+    s->sites++;
+}
+
+// Whether one access of this shape carries the offset itself.
+static bool off_fits(int64_t total, bool pair, int64_t scale)
+{
+    if (pair) {
+        return total % scale == 0 && total >= -64 * scale
+            && total <= 63 * scale;
+    }
+    return (total >= -256 && total <= 255)
+        || (total >= 0 && total % scale == 0 && total / scale <= 4095);
+}
+
+static unsigned off_reason(int64_t total, bool pair, int64_t scale)
+{
+    if (pair) {
+        return ARMLINT_OFFSET_PAIR_REACH;
+    }
+    if (total < 0) {
+        return ARMLINT_OFFSET_BELOW;
+    }
+    if (total <= 4095 * scale) {
+        return ARMLINT_OFFSET_MISALIGNED;
+    }
+    return total < ((int64_t)1 << 24) ? ARMLINT_OFFSET_PAST
+                                      : ARMLINT_OFFSET_FAR;
+}
+
+static void off_reset(armlint_offsets *o)
+{
+    memset(o->reg, 0, sizeof(o->reg));
+}
+
+// A memory operand, decoded from the word.
+typedef struct {
+    unsigned form;
+    unsigned rn;
+    bool pair;
+    bool writeback;
+    bool indexed;           // register offset
+    unsigned rm, option, amount;
+    int64_t scale;
+    int64_t imm;
+} off_access;
+
+static bool off_decode(uint32_t op, off_access *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->rn = (op >> 5) & 0x1Fu;
+    bool vec = (op & 0x04000000u) != 0;
+    unsigned size = op >> 30;
+    if ((op & 0x3B000000u) == 0x18000000u) {
+        a->form = ARMLINT_OFFSET_LITERAL;
+        return true;
+    }
+    if ((op & 0x3A000000u) == 0x28000000u) {
+        a->pair = true;
+        a->scale = vec ? (int64_t)4 << size : (size == 2 ? 8 : 4);
+        int64_t imm7 = (int64_t)((op >> 15) & 0x7Fu);
+        a->imm = ((imm7 ^ 0x40) - 0x40) * a->scale;
+        unsigned mode = (op >> 23) & 3u;
+        a->writeback = mode == 1 || mode == 3;
+        a->form = a->writeback ? ARMLINT_OFFSET_WRITEBACK
+            : a->imm == 0 ? ARMLINT_OFFSET_ZERO : ARMLINT_OFFSET_PAIR;
+        return true;
+    }
+    a->scale = vec && ((op >> 23) & 1u) != 0 ? 16 : (int64_t)1 << size;
+    if ((op & 0x3B000000u) == 0x39000000u) {
+        a->imm = (int64_t)((op >> 10) & 0xFFFu) * a->scale;
+        a->form = a->imm == 0 ? ARMLINT_OFFSET_ZERO : ARMLINT_OFFSET_SCALED;
+        return true;
+    }
+    if ((op & 0x3B200000u) == 0x38000000u) {
+        int64_t imm9 = (int64_t)((op >> 12) & 0x1FFu);
+        a->imm = (imm9 ^ 0x100) - 0x100;
+        unsigned mode = (op >> 10) & 3u;
+        a->writeback = mode == 1 || mode == 3;
+        a->form = a->writeback ? ARMLINT_OFFSET_WRITEBACK
+            : a->imm == 0 ? ARMLINT_OFFSET_ZERO : ARMLINT_OFFSET_UNSCALED;
+        return true;
+    }
+    if ((op & 0x3B200C00u) == 0x38200800u) {
+        a->indexed = true;
+        a->rm = (op >> 16) & 0x1Fu;
+        a->option = (op >> 13) & 7u;
+        a->amount = 0;
+        if (((op >> 12) & 1u) != 0) {
+            while (((int64_t)1 << a->amount) < a->scale) {
+                a->amount++;
+            }
+        }
+        a->form = ARMLINT_OFFSET_REGISTER;
+        return true;
+    }
+    return false;
+}
+
+// Tally the memory operand of the instruction at addr, and the offset
+// it reaches when its base or index was formed in view.
+static void off_access_tally(armlint_offsets *o, uint32_t op, uint64_t addr)
+{
+    off_access a;
+    if (!off_decode(op, &a)) {
+        return;
+    }
+    o->operands++;
+    o->forms[a.form]++;
+    if (a.form == ARMLINT_OFFSET_LITERAL) {
+        return;
+    }
+    if (a.rn == 31 || a.rn == 29) {
+        o->frame_operands++;
+    }
+    if (a.writeback) {
+        return;
+    }
+    off_reg *be = a.rn < 31 ? &o->reg[a.rn] : NULL;
+    if (be != NULL && be->kind == OFFK_GLOBAL) {
+        return;
+    }
+    if (be != NULL && be->kind != OFFK_BASED) {
+        be = NULL;
+    }
+    off_reg *ie = NULL;
+    int64_t total = be != NULL ? be->value : 0;
+    if (a.indexed) {
+        if (a.rm == 31 || o->reg[a.rm].kind != OFFK_CONST) {
+            return;
+        }
+        ie = &o->reg[a.rm];
+        uint64_t v = (uint64_t)ie->value;
+        if (a.option == 2) {
+            v &= 0xFFFFFFFFu;                       // uxtw
+        } else if (a.option == 6) {
+            v = (uint64_t)(int64_t)(int32_t)v;      // sxtw
+        }
+        total += (int64_t)(v << a.amount);
+    } else {
+        if (be == NULL) {
+            return;
+        }
+        total += a.imm;
+    }
+    if (off_fits(total, a.pair, a.scale)) {
+        o->within++;
+        return;
+    }
+    unsigned root = be != NULL ? be->root : a.rn;
+    bool frame = root == 31 || root == 29;
+    unsigned formed = 0;
+    bool first = false;
+    if (be != NULL && !be->charged) {
+        formed += be->ninsns;
+        be->charged = true;
+        first = true;
+    }
+    if (ie != NULL && !ie->charged) {
+        formed += ie->ninsns;
+        ie->charged = true;
+    }
+    if (frame) {
+        o->frame_sites++;
+        o->frame_insns += formed;
+        return;
+    }
+    o->sites++;
+    o->insns += formed;
+    o->reasons[off_reason(total, a.pair, a.scale)]++;
+    if (ie != NULL || be->by_const) {
+        o->by_index++;
+    }
+    off_record(o, total, addr);
+    // A base formed earlier from the same root, still live (or live
+    // until this one replaced it in the same register), that reaches
+    // this offset: the one formed for it was not needed.
+    if (first && be->had_prev
+            && off_fits(total - be->prev, a.pair, a.scale)) {
+        o->reached++;
+    } else if (first) {
+        for (unsigned j = 0; j < 31; j++) {
+            const off_reg *e = &o->reg[j];
+            if (e != be && e->kind == OFFK_BASED && e->root == root
+                    && e->seq < be->seq
+                    && off_fits(total - e->value, a.pair, a.scale)) {
+                o->reached++;
+                break;
+            }
+        }
+    }
+}
+
+// What the instruction leaves in its destination, when the tracker
+// follows it. Returns false for every other instruction.
+static bool off_produce(const armlint_offsets *o, uint32_t op, unsigned *rd,
+                        off_reg *out)
+{
+    memset(out, 0, sizeof(*out));
+    *rd = op & 0x1Fu;
+    unsigned rn = (op >> 5) & 0x1Fu;
+    bool sf = (op >> 31) != 0;
+    // ADR, ADRP.
+    if ((op & 0x1F000000u) == 0x10000000u) {
+        out->kind = OFFK_GLOBAL;
+        return true;
+    }
+    // MOVN, MOVZ, MOVK.
+    if ((op & 0x1F800000u) == 0x12800000u) {
+        unsigned opc = (op >> 29) & 3u;
+        unsigned hw = (op >> 21) & 3u;
+        uint64_t imm = (uint64_t)((op >> 5) & 0xFFFFu) << (16 * hw);
+        if (opc == 1 || (!sf && hw > 1)) {
+            return false;
+        }
+        const off_reg *e = *rd < 31 ? &o->reg[*rd] : NULL;
+        out->kind = OFFK_CONST;
+        out->ninsns = 1;
+        if (opc == 0) {
+            out->value = (int64_t)(sf ? ~imm : ~imm & 0xFFFFFFFFu);
+        } else if (opc == 2) {
+            out->value = (int64_t)imm;
+        } else {
+            if (e == NULL || e->kind != OFFK_CONST) {
+                return false;
+            }
+            uint64_t keep = ~((uint64_t)0xFFFFu << (16 * hw));
+            uint64_t v = ((uint64_t)e->value & keep) | imm;
+            out->value = (int64_t)(sf ? v : v & 0xFFFFFFFFu);
+            out->ninsns = e->ninsns < 200 ? e->ninsns + 1 : e->ninsns;
+            out->charged = e->charged;
+        }
+        return true;
+    }
+    // MOV of a bitmask immediate: ORR with the zero register.
+    if ((op & 0x7F800000u) == 0x32000000u && rn == 31) {
+        uint64_t v;
+        if (!decode_bitmask_imm_value((op >> 22) & 1u, (op >> 16) & 0x3Fu,
+                                      (op >> 10) & 0x3Fu, sf ? 64 : 32,
+                                      &v)) {
+            return false;
+        }
+        out->kind = OFFK_CONST;
+        out->ninsns = 1;
+        out->value = (int64_t)v;
+        return true;
+    }
+    int64_t delta;
+    unsigned base = rn;
+    unsigned extra = 1;
+    bool by_const = false;
+    if ((op & 0x7F800000u) == 0x11000000u
+            || (op & 0x7F800000u) == 0x51000000u) {
+        // ADD or SUB of an immediate; register 31 is sp.
+        if (!sf) {
+            return false;
+        }
+        delta = (int64_t)((op >> 10) & 0xFFFu);
+        if (((op >> 22) & 1u) != 0) {
+            delta <<= 12;
+        }
+        if ((op & 0x40000000u) != 0) {
+            delta = -delta;
+        }
+    } else if ((op & 0x7F200000u) == 0x0B000000u
+               || (op & 0x7F200000u) == 0x4B000000u
+               || (op & 0x7FE00000u) == 0x0B200000u
+               || (op & 0x7FE00000u) == 0x4B200000u) {
+        // ADD or SUB of a register that holds a constant: the shifted
+        // form with LSL, or the extended form with UXTX, whose
+        // register 31 is sp.
+        bool extended = (op & 0x00200000u) != 0;
+        bool sub = (op & 0x40000000u) != 0;
+        unsigned rm = (op >> 16) & 0x1Fu;
+        unsigned amount;
+        if (!sf || rm == 31) {
+            return false;
+        }
+        if (extended) {
+            if (((op >> 13) & 7u) != 3u) {
+                return false;
+            }
+            amount = (op >> 10) & 7u;
+            if (amount > 4) {
+                return false;
+            }
+        } else {
+            if (((op >> 22) & 3u) != 0 || rn == 31) {
+                return false;
+            }
+            amount = (op >> 10) & 0x3Fu;
+        }
+        const off_reg *c = &o->reg[rm];
+        if (c->kind != OFFK_CONST) {
+            // The constant may be the first operand of an ADD.
+            if (sub || extended || amount != 0
+                    || o->reg[rn].kind != OFFK_CONST) {
+                return false;
+            }
+            c = &o->reg[rn];
+            base = rm;
+        }
+        delta = (int64_t)((uint64_t)c->value << amount);
+        if (sub) {
+            delta = (int64_t)(0 - (uint64_t)delta);
+        }
+        extra += c->ninsns;
+        by_const = true;
+    } else {
+        return false;
+    }
+    if (*rd == 31) {
+        return false;
+    }
+    const off_reg *b = base < 31 ? &o->reg[base] : NULL;
+    if (b != NULL && b->kind == OFFK_GLOBAL) {
+        out->kind = OFFK_GLOBAL;
+        return true;
+    }
+    out->kind = OFFK_BASED;
+    out->by_const = by_const;
+    if (b != NULL && b->kind == OFFK_BASED) {
+        out->root = b->root;
+        out->value = (int64_t)((uint64_t)b->value + (uint64_t)delta);
+        out->ninsns = b->ninsns < 200 ? (uint8_t)(b->ninsns + extra)
+                                      : b->ninsns;
+        out->by_const = by_const || b->by_const;
+        // A chain's earlier instructions were counted when the base
+        // they formed was used.
+        if (b->charged) {
+            out->ninsns = (uint8_t)extra;
+        }
+    } else if (base == *rd) {
+        // A register advanced in place: a stride, not a field.
+        return false;
+    } else {
+        out->root = (uint8_t)base;
+        out->value = delta;
+        out->ninsns = (uint8_t)extra;
+    }
+    return true;
+}
+
+void armlint_offsets_scan(armlint_offsets *offsets, csh handle,
+                          const uint8_t *inst, size_t len,
+                          uint64_t base_addr, unsigned features)
+{
+    if (offsets == NULL || inst == NULL) {
+        return;
+    }
+    armlint_offsets *o = offsets;
+    cs_insn *insn = cs_malloc(handle);
+    if (insn == NULL) {
+        return;
+    }
+    const uint8_t *code = inst;
+    size_t size = len & ~(size_t)3;
+    uint64_t address = base_addr;
+    size_t nslots = 0;
+    uint8_t *targets = scan_branch_targets(inst, size, features, &nslots);
+    off_reset(o);
+    while (size >= 4) {
+        size_t pool = v8pool_skip_bytes(features, code, size);
+        if (pool != 0) {
+            code += pool;
+            size -= pool;
+            address += pool;
+            off_reset(o);
+            continue;
+        }
+        uint32_t op = buf_word_at(code, 0);
+        uint64_t insn_addr = address;
+        size_t slot = (size_t)(insn_addr - base_addr) / 4u;
+        if (targets != NULL && slot < nslots
+                && ((targets[slot >> 3] >> (slot & 7u)) & 1u) != 0) {
+            off_reset(o);
+        }
+        if (!cs_disasm_iter(handle, &code, &size, &address, insn)) {
+            code += 4;
+            size -= 4;
+            address += 4;
+            o->skipped++;
+            off_reset(o);
+            continue;
+        }
+        o->instructions++;
+        o->seq++;
+        off_access_tally(o, op, insn_addr);
+
+        unsigned rd;
+        off_reg made;
+        bool produced = off_produce(o, op, &rd, &made);
+        uint32_t written = insn_gpr_write_mask(insn);
+        // BL; BLR and its authenticating forms: the call clobbers
+        // x0-x18 and x30.
+        bool call = (op & 0xFC000000u) == 0x94000000u
+            || ((op & 0xFE000000u) == 0xD6000000u
+                && ((op >> 21) & 3u) == 1u);
+        if (call) {
+            written |= 0x4007FFFFu;
+        }
+        bool sp_written = insn_writes_sp(op);
+        // The base this one replaces in its own register, when the
+        // root both stand on is not written here.
+        if (produced && rd < 31 && made.kind == OFFK_BASED
+                && o->reg[rd].kind == OFFK_BASED
+                && o->reg[rd].root == made.root && made.root != rd
+                && !(made.root == 31 ? sp_written
+                                     : ((written >> made.root) & 1u) != 0)) {
+            made.had_prev = true;
+            made.prev = o->reg[rd].value;
+        }
+        for (unsigned j = 0; j < 31; j++) {
+            off_reg *e = &o->reg[j];
+            if (((written >> j) & 1u) != 0) {
+                e->kind = OFFK_NONE;
+            } else if (e->kind == OFFK_BASED
+                       && (e->root == 31 ? sp_written
+                                         : ((written >> e->root) & 1u) != 0)) {
+                e->kind = OFFK_NONE;
+            }
+        }
+        if (produced && rd < 31
+                && !(made.kind == OFFK_BASED && made.root == rd)) {
+            made.seq = o->seq;
+            o->reg[rd] = made;
+        }
+        // B; BR, RET and the exception returns end the block.
+        if ((op & 0xFC000000u) == 0x14000000u
+                || ((op & 0xFE000000u) == 0xD6000000u && !call)) {
+            off_reset(o);
+        }
+    }
+    free(targets);
+    cs_free(insn, 1);
+}
+
+static int off_slot_order(const void *pa, const void *pb)
+{
+    const off_slot *a = pa;
+    const off_slot *b = pb;
+    if (a->sites != b->sites) {
+        return a->sites > b->sites ? -1 : 1;
+    }
+    return a->value < b->value ? -1 : a->value > b->value;
+}
+
+static void off_print_value(int64_t value)
+{
+    if (value < 0) {
+        printf("-0x%" PRIx64, 0 - (uint64_t)value);
+    } else {
+        printf("0x%" PRIx64, (uint64_t)value);
+    }
+}
+
+void armlint_offsets_print(const armlint_offsets *offsets, bool verbose)
+{
+    if (offsets == NULL) {
+        return;
+    }
+    const armlint_offsets *o = offsets;
+    printf("offset census: %" PRIu64 " instructions, %" PRIu64
+        " undecodable words skipped\n", o->instructions, o->skipped);
+    printf("  memory operands: %" PRIu64 "; no offset %" PRIu64
+        ", scaled immediate %" PRIu64 ", unscaled immediate %" PRIu64
+        ", pair immediate %" PRIu64 ", pre- or post-indexed %" PRIu64
+        ", register index %" PRIu64 ", literal %" PRIu64 "\n",
+        o->operands, o->forms[ARMLINT_OFFSET_ZERO],
+        o->forms[ARMLINT_OFFSET_SCALED], o->forms[ARMLINT_OFFSET_UNSCALED],
+        o->forms[ARMLINT_OFFSET_PAIR], o->forms[ARMLINT_OFFSET_WRITEBACK],
+        o->forms[ARMLINT_OFFSET_REGISTER], o->forms[ARMLINT_OFFSET_LITERAL]);
+    printf("    based on sp or x29: %" PRIu64 "\n", o->frame_operands);
+    printf("  offsets formed outside the access: %" PRIu64 " sites carrying "
+        "%zu distinct values, formed by %" PRIu64 " instructions (%.2f%% of "
+        "the instructions swept)\n", o->sites, o->nvalues, o->insns,
+        reg_share(o->insns, o->instructions));
+    printf("    by what the immediate misses: below -256 %" PRIu64
+        ", not a multiple of the access size %" PRIu64
+        ", past the scaled immediate %" PRIu64 ", 16 MiB and above %" PRIu64
+        ", past a pair's reach %" PRIu64 "\n",
+        o->reasons[ARMLINT_OFFSET_BELOW],
+        o->reasons[ARMLINT_OFFSET_MISALIGNED],
+        o->reasons[ARMLINT_OFFSET_PAST], o->reasons[ARMLINT_OFFSET_FAR],
+        o->reasons[ARMLINT_OFFSET_PAIR_REACH]);
+    printf("    by how it was formed: ADD or SUB of an immediate %" PRIu64
+        ", a constant in a register %" PRIu64 "\n", o->sites - o->by_index,
+        o->by_index);
+    printf("    an earlier base still in a register reaches: %" PRIu64
+        " of them\n", o->reached);
+    printf("  from sp or x29, not in the table: %" PRIu64 " sites formed by %"
+        PRIu64 " instructions\n", o->frame_sites, o->frame_insns);
+    printf("  within the access's own immediate: %" PRIu64 " sites\n",
+        o->within);
+    if (o->failed) {
+        printf("  the value table ran out of memory and is incomplete\n");
+    }
+    if (o->nvalues == 0) {
+        return;
+    }
+    off_slot *sorted = malloc(o->nvalues * sizeof(*sorted));
+    if (sorted == NULL) {
+        return;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < o->nslots; i++) {
+        if (o->slots[i].used) {
+            sorted[n++] = o->slots[i];
+        }
+    }
+    qsort(sorted, n, sizeof(*sorted), off_slot_order);
+    uint64_t top = 0;
+    for (size_t i = 0; i < n && i < OFF_TOP; i++) {
+        top += sorted[i].sites;
+    }
+    printf("  most sites at one offset; the %d most frequent values carry "
+        "%.2f%% of the sites:\n", OFF_TOP, reg_share(top, o->sites));
+    printf("    %9s  %s\n", "sites", "value");
+    for (size_t i = 0; i < n && i < OFF_TOP; i++) {
+        printf("    %9" PRIu64 "  ", sorted[i].sites);
+        off_print_value(sorted[i].value);
+        if (verbose) {
+            printf("  at");
+            for (uint64_t k = 0; k < sorted[i].sites && k < OFF_SAMPLES;
+                    k++) {
+                printf("%s 0x%" PRIx64, k == 0 ? "" : ",",
+                    sorted[i].first[k]);
+            }
+        }
+        printf("\n");
+    }
+    if (n > OFF_TOP) {
+        printf("    (%zu more distinct values)\n", n - OFF_TOP);
+    }
+    free(sorted);
+}
