@@ -1,10 +1,10 @@
-extension audit: 82 instructions, 0 undecodable words skipped
-  definitions tracked: 12 64-bit, 21 32-bit
+extension audit: 87 instructions, 0 undecodable words skipped
+  definitions tracked: 13 64-bit, 22 32-bit
   checked        4  64-bit write compared as 32 bits and used as a 64-bit address index
                    3  from fcvtzs
                    1  from ldr
-  index          1  64-bit write read as 32 bits and as a 64-bit address index
-                   1  from fcvtzs
+  index          2  64-bit write read as 32 bits and as a 64-bit address index
+                   2  from fcvtzs
   base           1  64-bit write read as 32 bits and as a 64-bit address base
                    1  from ldr
   arith          1  64-bit write read as 32 bits and as a 64-bit operand
@@ -19,3 +19,4 @@ extension audit: 82 instructions, 0 undecodable words skipped
   base     def 0xbc ldr      r32 0xc0 cmp    r64 0xc8 ldr    _base+0
   arith    def 0xd0 madd     r32 0xd4 add    r64 0xd8 cmp    _operand+0
   signed   def 0xe4 sub      sext 0xe8 ldr    r64 0xec ldr    _signed+0
+  index    def 0x148 fcvtzs   r32 0x14c cmp    r64 0x154 ldr    _sentinel+0

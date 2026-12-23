@@ -569,7 +569,7 @@ with one kind added, and it replaces the lint scan.
 
 | Kind | The definition | Its readers |
 | --- | --- | --- |
-| `checked` | a 64-bit write | compared as 32 bits and used as a 64-bit address index, with no 64-bit compare of it anywhere |
+| `checked` | a 64-bit write | compared for order as 32 bits and used as a 64-bit address index, with no 64-bit compare of it anywhere |
 | `index` | a 64-bit write | read as 32 bits and as a 64-bit address index |
 | `base` | a 64-bit write | read as 32 bits and as a 64-bit address base |
 | `arith` | a 64-bit write | read as 32 bits and as another 64-bit operand |
@@ -616,6 +616,9 @@ Unlike the lint scan this is a heuristic with false positives.
 * A64 cannot always put a base and an index in one memory operand, so
   an address formed by `add` or a shift counts as an address for what
   it was formed from.
+* A 32-bit compare makes a finding `checked` only when the first
+  reader of its flags is an ordered condition. One read by `eq` or
+  `ne` tests for a sentinel or a type and bounds nothing.
 * A 64-bit compare of the value is a range check that saw the upper
   half, and makes a `checked` finding an `index` one. A compare of the
   sign-extended value against a bound (`cmp x2, w0, sxtw`) proves bit
@@ -635,8 +638,8 @@ objects of a `--perf-prof` dump through `tools/perfjit2elf.py`):
 $ ./armlint -m v8 -z jit.elf | grep -v ' from '
 extension audit: 9873484 instructions, 341612 undecodable words skipped
   definitions tracked: 1159637 64-bit, 1425182 32-bit
-  checked        7  64-bit write compared as 32 bits and used as a 64-bit address index
-  index         52  64-bit write read as 32 bits and as a 64-bit address index
+  checked        3  64-bit write compared as 32 bits and used as a 64-bit address index
+  index         56  64-bit write read as 32 bits and as a 64-bit address index
   base       10565  64-bit write read as 32 bits and as a 64-bit address base
   arith       3775  64-bit write read as 32 bits and as a 64-bit operand
   signed        37  32-bit write read sign-extended and as a 64-bit address
@@ -648,7 +651,7 @@ selector that elided each explicit zero-extension would emit -- changes
 from `smull`, which the report names `smaddl`, and 13 from `add`) and
 330 `arith` ones. At the other sites the audit says nothing: where the
 source is a 32-bit write the elision is correct, and where the scan
-had lost the source it cannot tell. `checked` stays at 7: V8
+had lost the source it cannot tell. `checked` stays at 3: V8
 bounds-checks these indices with a 64-bit compare, which a wrong upper
 half fails.
 
@@ -657,7 +660,7 @@ The absolute counts are noisier than the diff:
 * **`base` and `arith` are mostly tagged values.** With pointer
   compression a tagged value is compared and Smi-untagged at 32 bits
   and dereferenced at 64, by design.
-* **None of the 7 `checked` findings was confirmed as a missing
+* **None of the 3 `checked` findings was confirmed as a missing
   extension.** Each reaches its two readers through reloads of frame
   slots, where the "may" meet keeps a value alive in a slot the
   allocator has since reused; they were not all traced to the end. A
@@ -679,9 +682,9 @@ The absolute counts are noisier than the diff:
 | libc.so.6 | 293,425 | 10 | 45 | 59 | 358 | 0 |
 | libcrypto.so.3 | 693,387 | 16 | 17 | 24 | 465 | 1 |
 | python3.13 | 805,366 | 19 | 36 | 188 | 867 | 2 |
-| libLLVM.so.19.1 | 13,666,260 | 180 | 632 | 5,801 | 19,349 | 27 |
-| libxul.so | 29,248,757 | 405 | 4,376 | 9,822 | 25,535 | 66 |
-| chromium | 43,674,098 | 147 | 8,768 | 42,805 | 89,494 | 144 |
+| libLLVM.so.19.1 | 13,666,260 | 120 | 692 | 5,801 | 19,349 | 27 |
+| libxul.so | 29,248,757 | 373 | 4,408 | 9,822 | 25,535 | 66 |
+| chromium | 43,674,098 | 110 | 8,805 | 42,805 | 89,494 | 144 |
 
 Limitations:
 

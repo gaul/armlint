@@ -143,3 +143,13 @@ _counter:
     ret
 
 9:  ret
+
+    .globl  _sentinel
+_sentinel:
+    // Not checked: the 32-bit compare tests for one value and bounds
+    // nothing, so the definition is an index finding.
+    fcvtzs  x1, d0              // flagged: index
+    cmp     w1, w2
+    b.eq    1f
+    ldr     w0, [x0, x1, lsl #2]
+1:  ret

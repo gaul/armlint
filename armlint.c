@@ -40009,6 +40009,34 @@ static void ext_judge(armlint_extend *x)
     x->ndefs = 0;
 }
 
+// Whether the first reader of the flags the compare at i sets is an
+// equality condition. A compare whose reader is not found within a few
+// instructions of straight-line code counts as ordered.
+static bool ext_cmp_equality(const struct ext_insn *dec, size_t i, size_t n)
+{
+    for (size_t j = i + 1; j < n && j <= i + 8; j++) {
+        uint32_t w = dec[j].word;
+        unsigned cond;
+        if ((w & 0xFF000000u) == 0x54000000u) {
+            cond = w & 15u;                     // B.cond, BC.cond
+        } else if ((w & 0x1FE00000u) == 0x1A800000u     // CSEL family
+                || (w & 0x1FE00000u) == 0x1A400000u) {  // CCMP, CCMN
+            cond = (w >> 12) & 15u;
+        } else if ((dec[j].flags & (XI_CMP | XI_BRANCH | XI_BAD)) != 0
+                || ((w & 0x1F000000u) == 0x11000000u && (w >> 29 & 1u))
+                || ((w & 0x1F000000u) == 0x0B000000u && (w >> 29 & 1u))
+                || (w & 0x7F000000u) == 0x6A000000u     // ANDS, BICS
+                || (w & 0x7F800000u) == 0x72000000u     // ANDS #imm
+                || (w & 0xFF203C00u) == 0x1E202000u) {  // FCMP
+            return false;
+        } else {
+            continue;
+        }
+        return cond <= 1;
+    }
+    return false;
+}
+
 // Analyze the n words at code as one control-flow graph: decode them,
 // split them into blocks, iterate to a fixpoint, record, judge.
 static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
@@ -40047,6 +40075,14 @@ static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
             x->instructions++;
         }
         i++;
+    }
+    // A compare whose flags go to EQ or NE tests for one value (a
+    // sentinel, a type), and bounds nothing: it stays a 32-bit read
+    // and stops being the compare of a checked finding.
+    for (size_t i = 0; i < n; i++) {
+        if ((dec[i].flags & XI_CMP) != 0 && ext_cmp_equality(dec, i, n)) {
+            dec[i].flags &= (uint8_t)~XI_CMP;
+        }
     }
     // Leaders: the entry, what follows a branch, a landing pad, and
     // the targets of direct branches and of ADR.
