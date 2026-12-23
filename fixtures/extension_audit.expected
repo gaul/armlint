@@ -1,5 +1,5 @@
-extension audit: 87 instructions, 0 undecodable words skipped
-  definitions tracked: 13 64-bit, 22 32-bit
+extension audit: 111 instructions, 0 undecodable words skipped
+  definitions tracked: 16 64-bit, 28 32-bit
   checked        4  64-bit write compared as 32 bits and used as a 64-bit address index
                    3  from fcvtzs
                    1  from ldr

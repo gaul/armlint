@@ -38548,6 +38548,8 @@ enum {
 #define XI_BRANCH 0x10u     // ends a block
 #define XI_BAD 0x20u        // not an instruction
 #define XI_LANDING 0x40u    // an indirect branch may land here
+#define XI_EQUAL 0x80u      // a compare read by EQ or NE
+#define XI_UNSIGNED 0x100u  // a compare read by HS, LO, HI or LS
 
 #define XSP_MOVE 1u
 #define XSP_RESET 2u
@@ -38573,7 +38575,7 @@ struct ext_insn {
     struct ext_write writes[3];
     uint8_t nreads;
     uint8_t nwrites;
-    uint8_t flags;
+    uint16_t flags;
     // A load or store through sp (1) or x29 (2), with no index.
     uint8_t mem_base;
     uint8_t mem_len;    // bytes each register moves
@@ -38661,6 +38663,9 @@ struct armlint_extend {
     size_t capdefs;
     int32_t *def_at;        // three per instruction, one per write
     bool collect;           // the final pass: record reads
+    // Per register, within a block: one more than the 32-bit
+    // definition it holds the SXTW of, or 0.
+    uint32_t sx[EXT_GPRS];
     struct ext_regs cur;
 };
 
@@ -38837,8 +38842,11 @@ static bool xd_dp_imm(uint32_t op, struct ext_insn *e)
         if (!sf) {
             xd_read(e, rn, 32, XW_ARITH, 0);
             if (!test) {
-                xd_write(e, rd, opc == 1 && rn == 31 ? XH_DEFINED : XH_W,
-                         31, 31);
+                // A mask that clears bit 31 leaves a value both
+                // extensions agree on, as a constant does.
+                bool clear = (opc == 0 || opc == 3) && (mask >> 31) == 0;
+                xd_write(e, rd, clear || (opc == 1 && rn == 31)
+                                ? XH_DEFINED : XH_W, 31, 31);
             }
             return true;
         }
@@ -38901,7 +38909,12 @@ static bool xd_dp_imm(uint32_t op, struct ext_insn *e)
             if (opc == 1) {
                 xd_read(e, rd, 32, XW_ARITH, 0);
             }
-            xd_write(e, rd, XH_W, 31, 31);
+            // An unsigned field that stops short of bit 31 is not
+            // negative: LSR, UBFX, and UBFIZ below the top.
+            bool clear = opc == 2
+                && (imms >= immr ? !(immr == 0 && imms == 31)
+                                 : 32 - immr + imms < 31);
+            xd_write(e, rd, clear ? XH_DEFINED : XH_W, 31, 31);
             return true;
         }
         if (opc == 1) {
@@ -39154,7 +39167,10 @@ static bool xd_ldst(uint32_t op, struct ext_insn *e)
     }
     if (!fp && !store && !prefetch) {
         if (opc == 1) {
-            xd_write(e, rt, size == 3 ? XH_LOAD : XH_W, 0, 31);
+            // A byte or a halfword zero-extends to a value that is not
+            // negative.
+            xd_write(e, rt, size == 3 ? XH_LOAD : size == 2 ? XH_W
+                            : XH_DEFINED, 0, 31);
         } else if (opc == 2) {
             e->mnem = "ldrs";
             xd_write(e, rt, XH_DEFINED, 31, 31);
@@ -39692,7 +39708,11 @@ static void ext_read(armlint_extend *x, struct ext_reg r, unsigned width,
     }
     struct ext_def *d = &x->defs[r.def];
     if (width == 32) {
-        if ((flags & XR_SBOUND) != 0) {
+        // An unsigned 32-bit bound, like a compare of the
+        // sign-extended value, is the check an address use relies on.
+        if ((flags & XR_SBOUND) != 0
+                || (e->flags & (XI_CMP | XI_UNSIGNED))
+                    == (XI_CMP | XI_UNSIGNED)) {
             d->sbound = true;
         }
         if ((flags & XR_SEXT) != 0 && !d->sext) {
@@ -39744,6 +39764,21 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
     for (unsigned i = 0; i < e->nreads; i++) {
         const struct ext_op *o = &e->reads[i];
         ext_read(x, s->regs[o->reg], o->width, o->kind, o->flags, addr, e);
+        // SXTW and then an ordered 64-bit compare of the result is the
+        // same proof as a compare with an SXTW operand: a negative
+        // value fails it, so past it the two extensions agree.
+        if (x->collect && o->width == 64 && o->reg < EXT_GPRS
+                && x->sx[o->reg] != 0
+                && (e->flags & (XI_BOUND | XI_EQUAL)) == XI_BOUND) {
+            x->defs[x->sx[o->reg] - 1].sbound = true;
+        }
+    }
+    uint32_t sx_new = 0;
+    if ((e->word & 0xFFFFFC00u) == 0x93407C00u) {       // SXTW
+        struct ext_reg from = s->regs[(e->word >> 5) & 31u];
+        if ((e->word >> 5 & 31u) < EXT_GPRS && from.state == XS_DEF32) {
+            sx_new = from.def + 1;
+        }
     }
     if (e->sp_how == XSP_MOVE && e->sp_delta < 0) {
         s->pushed = true;
@@ -39846,6 +39881,7 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
     }
     for (unsigned i = 0; i < e->nwrites; i++) {
         s->regs[e->writes[i].reg] = next[i];
+        x->sx[e->writes[i].reg] = sx_new;
         if (e->writes[i].reg == 29) {
             ext_slot_drop_base(s, 2);
         }
@@ -39859,6 +39895,7 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
         unsigned g = (unsigned)__builtin_ctz(m);
         if (g < EXT_GPRS) {
             s->regs[g].state = XS_UNKNOWN;
+            x->sx[g] = 0;
             if (g == 29) {
                 ext_slot_drop_base(s, 2);
             }
@@ -39870,6 +39907,7 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
     // pops the arguments pushed for it, which leaves sp this scan
     // cannot say where.
     if ((e->flags & XI_CALL) != 0) {
+        memset(x->sx, 0, sizeof(x->sx));
         bool std = (x->features & ARMLINT_FEATURE_AAPCS64) != 0;
         for (int g = 0; g < EXT_GPRS; g++) {
             if (!std || g < 19 || g == 30) {
@@ -40009,10 +40047,10 @@ static void ext_judge(armlint_extend *x)
     x->ndefs = 0;
 }
 
-// Whether the first reader of the flags the compare at i sets is an
-// equality condition. A compare whose reader is not found within a few
-// instructions of straight-line code counts as ordered.
-static bool ext_cmp_equality(const struct ext_insn *dec, size_t i, size_t n)
+// The condition of the first reader of the flags the compare at i
+// sets, or -1 where none is found within a few instructions of
+// straight-line code.
+static int ext_cmp_cond(const struct ext_insn *dec, size_t i, size_t n)
 {
     for (size_t j = i + 1; j < n && j <= i + 8; j++) {
         uint32_t w = dec[j].word;
@@ -40028,13 +40066,13 @@ static bool ext_cmp_equality(const struct ext_insn *dec, size_t i, size_t n)
                 || (w & 0x7F000000u) == 0x6A000000u     // ANDS, BICS
                 || (w & 0x7F800000u) == 0x72000000u     // ANDS #imm
                 || (w & 0xFF203C00u) == 0x1E202000u) {  // FCMP
-            return false;
+            return -1;
         } else {
             continue;
         }
-        return cond <= 1;
+        return (int)cond;
     }
-    return false;
+    return -1;
 }
 
 // Analyze the n words at code as one control-flow graph: decode them,
@@ -40080,8 +40118,15 @@ static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
     // sentinel, a type), and bounds nothing: it stays a 32-bit read
     // and stops being the compare of a checked finding.
     for (size_t i = 0; i < n; i++) {
-        if ((dec[i].flags & XI_CMP) != 0 && ext_cmp_equality(dec, i, n)) {
-            dec[i].flags &= (uint8_t)~XI_CMP;
+        if ((dec[i].flags & (XI_CMP | XI_BOUND)) == 0) {
+            continue;
+        }
+        int cond = ext_cmp_cond(dec, i, n);
+        if (cond == 0 || cond == 1) {
+            dec[i].flags &= (uint16_t)~XI_CMP;
+            dec[i].flags |= XI_EQUAL;
+        } else if (cond == 2 || cond == 3 || cond == 8 || cond == 9) {
+            dec[i].flags |= XI_UNSIGNED;
         }
     }
     // Leaders: the entry, what follows a branch, a landing pad, and
@@ -40173,6 +40218,7 @@ static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
             }
             x->cur = in[b];
             x->cur.pushed = false;
+            memset(x->sx, 0, sizeof(x->sx));
             for (size_t i = start[b]; i < start[b + 1]; i++) {
                 ext_step(x, &dec[i], vaddr + 4 * i, i);
             }

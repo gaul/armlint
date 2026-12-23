@@ -613,6 +613,9 @@ Unlike the lint scan this is a heuristic with false positives.
   definitions: `sxtw`, the signed loads, a bitfield extract or `ubfiz`
   of 32 bits or fewer, `and` with a mask below 2^32, a constant, and a
   small constant step, a shift or a mask of one of those.
+* A 32-bit result that cannot have bit 31 set is the same under
+  either extension, and is no definition for the `signed` kind: `and`
+  with a mask below 2^31, `lsr`, `ubfx`, a byte or halfword load.
 * A64 cannot always put a base and an index in one memory operand, so
   an address formed by `add` or a shift counts as an address for what
   it was formed from.
@@ -621,8 +624,11 @@ Unlike the lint scan this is a heuristic with false positives.
   `ne` tests for a sentinel or a type and bounds nothing.
 * A 64-bit compare of the value is a range check that saw the upper
   half, and makes a `checked` finding an `index` one. A compare of the
-  sign-extended value against a bound (`cmp x2, w0, sxtw`) proves bit
-  31 clear and withdraws a `signed` finding.
+  sign-extended value against a bound proves bit 31 clear and
+  withdraws a `signed` finding: `cmp x2, w0, sxtw`, or `sxtw x5, w0`
+  and then an ordered `cmp x5, x9`, which is V8's typed-array bounds
+  check. So does a 32-bit compare read by an unsigned condition, the
+  check the address use relies on.
 * A call forgets every register; under `-m aapcs64`, those the
   standard does not preserve.
 * Under `-m v8`, `orr`/`add` of the cage base in x28 is an extension,
@@ -637,12 +643,12 @@ objects of a `--perf-prof` dump through `tools/perfjit2elf.py`):
 ```console
 $ ./armlint -m v8 -z jit.elf | grep -v ' from '
 extension audit: 9873484 instructions, 341612 undecodable words skipped
-  definitions tracked: 1159637 64-bit, 1425182 32-bit
+  definitions tracked: 1159652 64-bit, 1301732 32-bit
   checked        3  64-bit write compared as 32 bits and used as a 64-bit address index
   index         56  64-bit write read as 32 bits and as a 64-bit address index
   base       10565  64-bit write read as 32 bits and as a 64-bit address base
   arith       3775  64-bit write read as 32 bits and as a 64-bit operand
-  signed        37  32-bit write read sign-extended and as a 64-bit address
+  signed        16  32-bit write read sign-extended and as a 64-bit address
 ```
 
 Rewriting every `mov wD, wS` in that dump as `mov xD, xS` -- what a
@@ -666,13 +672,18 @@ The absolute counts are noisier than the diff:
   allocator has since reused; they were not all traced to the end. A
   call that does not return (a deoptimization exit) also falls
   through in this graph.
-* **The `signed` findings that were read sit on a path that looks
-  unreachable.** TurboFan loads a tagged field at 32 bits, untags it
-  as a Smi on one path, and on the other dereferences it without
-  adding the cage base. The same source with a field that can hold a
-  HeapNumber decompresses the load first (checked on a Raspberry Pi
-  5), so the field is presumably known to hold a Smi; that was not
-  confirmed against V8's field representation.
+* **Most `signed` findings are dead paths of a generic lowering.**
+  TurboFan loads a field whose representation is Smi at 32 bits, with
+  no decompression, and converts it to an array index with a sequence
+  that handles a Smi, a HeapNumber and a string
+  (`CheckedTaggedToArrayIndex`). The last two dereference the
+  undecompressed value, on a path the field's representation rules
+  out. The machine code does not say so, and a compressed pointer
+  dereferenced without the cage base is what a real bug would look
+  like, so the audit reports them: 20 of the 30 in a full JetStream 3
+  dump from a Raspberry Pi 5 (34M instructions, V8 16.2), where
+  `checked` is 9, all in Wasm code; the three that were read are
+  stale slots.
 * **Compiled C and C++ report the counters a compiler widened** to 64
   bits and compares as the `int` they were declared. Debian 13's
   binaries on a Raspberry Pi 5:
@@ -681,10 +692,10 @@ The absolute counts are noisier than the diff:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | libc.so.6 | 293,425 | 10 | 45 | 59 | 358 | 0 |
 | libcrypto.so.3 | 693,387 | 16 | 17 | 24 | 465 | 1 |
-| python3.13 | 805,366 | 19 | 36 | 188 | 867 | 2 |
-| libLLVM.so.19.1 | 13,666,260 | 120 | 692 | 5,801 | 19,349 | 27 |
-| libxul.so | 29,248,757 | 373 | 4,408 | 9,822 | 25,535 | 66 |
-| chromium | 43,674,098 | 110 | 8,805 | 42,805 | 89,494 | 144 |
+| python3.13 | 805,366 | 19 | 36 | 188 | 867 | 0 |
+| libLLVM.so.19.1 | 13,666,260 | 120 | 692 | 5,801 | 19,390 | 21 |
+| libxul.so | 29,248,757 | 373 | 4,421 | 9,824 | 25,571 | 39 |
+| chromium | 43,674,098 | 110 | 8,909 | 42,805 | 89,537 | 83 |
 
 Limitations:
 

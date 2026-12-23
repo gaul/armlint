@@ -153,3 +153,42 @@ _sentinel:
     b.eq    1f
     ldr     w0, [x0, x1, lsl #2]
 1:  ret
+
+    .globl  _sxtw_bound
+_sxtw_bound:
+    // Clean: SXTW and an ordered 64-bit compare of the result is the
+    // same proof, the bounds check of a typed array.
+    sub     w1, w1, #1
+    sxtw    x5, w1
+    cmp     x5, x6
+    b.hs    1f
+    ldr     w0, [x0, x1, lsl #2]
+1:  ret
+
+    .globl  _unsigned_bound
+_unsigned_bound:
+    // Clean: an unsigned 32-bit bound is the check the address relies
+    // on, whatever else reads the value as signed.
+    sub     w1, w1, #1
+    cmp     w1, w2
+    b.hs    1f
+    smull   x6, w1, w7
+    ldr     w3, [x0, x1, lsl #2]
+    add     x0, x6, x3
+1:  ret
+
+    .globl  _masked
+_masked:
+    // Clean: a mask, an unsigned field or a byte leaves bit 31 clear,
+    // where the two extensions agree.
+    and     w1, w1, #0x7f
+    lsr     w2, w2, #3
+    ldrb    w3, [x0]
+    sxtw    x5, w1
+    sxtw    x6, w2
+    sxtw    x7, w3
+    ldr     w4, [x0, x1, lsl #2]
+    ldr     w8, [x0, x2, lsl #2]
+    ldr     w9, [x0, x3, lsl #2]
+    add     x0, x5, x6
+    ret
