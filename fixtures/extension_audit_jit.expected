@@ -1,0 +1,7 @@
+extension audit: 16 instructions, 0 undecodable words skipped
+  definitions tracked: 2 64-bit, 2 32-bit
+  checked        0  64-bit write compared as 32 bits and used as a 64-bit address index
+  index          0  64-bit write read as 32 bits and as a 64-bit address index
+  base           0  64-bit write read as 32 bits and as a 64-bit address base
+  arith          0  64-bit write read as 32 bits and as a 64-bit operand
+  signed         0  32-bit write read sign-extended and as a 64-bit address

@@ -38599,6 +38599,10 @@ struct ext_def {
     bool r32;
     bool cmp32;         // one of the 32-bit reads was a CMP
     bool cmp64;         // and a 64-bit CMP saw the whole value
+    bool chk;           // an index use the 32-bit CMP reaches
+    bool src_cmp32[2];  // the CMP had reached the source when this formed
+    uint64_t chk_addr;
+    const char *chk_name;
     bool sext;          // a read sign-extended the low half
     bool sbound;        // and a compare bounded the sign-extended value
     bool wide[XW_COUNT];
@@ -38615,6 +38619,9 @@ struct ext_def {
 
 struct ext_reg {
     uint8_t state;
+    // On some path here an ordered 32-bit compare has read the
+    // definition: what makes an index use that follows a checked one.
+    uint8_t cmp32;
     uint32_t def;       // index into defs for XS_DEF and XS_DEF32
 };
 
@@ -39603,7 +39610,9 @@ static bool ext_meet_reg(struct ext_reg *into, struct ext_reg from)
 {
     struct ext_reg m = *into;
     if (from.state >= XS_DEF32 && m.state >= XS_DEF32) {
-        if (from.state > m.state
+        if (from.state == m.state && from.def == m.def) {
+            m.cmp32 |= from.cmp32;
+        } else if (from.state > m.state
                 || (from.state == m.state && from.def < m.def)) {
             m = from;
         }
@@ -39616,8 +39625,12 @@ static bool ext_meet_reg(struct ext_reg *into, struct ext_reg from)
     } else if (m.state != from.state) {
         m.state = XS_DEFINED;
     }
+    if (m.state < XS_DEF32) {
+        m.cmp32 = 0;
+    }
     bool changed = m.state != into->state
-        || (m.state >= XS_DEF32 && m.def != into->def);
+        || (m.state >= XS_DEF32
+            && (m.def != into->def || m.cmp32 != into->cmp32));
     *into = m;
     return changed;
 }
@@ -39664,7 +39677,7 @@ static struct ext_reg ext_new_def(armlint_extend *x, size_t inst,
                                   const struct ext_insn *e, bool narrow,
                                   struct ext_reg base, struct ext_reg index)
 {
-    struct ext_reg r = {XS_UNKNOWN, 0};
+    struct ext_reg r = {XS_UNKNOWN, 0, 0};
     int32_t k = x->def_at[3 * inst + write];
     if (k < 0) {
         if (x->ndefs == x->capdefs) {
@@ -39692,6 +39705,8 @@ static struct ext_reg ext_new_def(armlint_extend *x, size_t inst,
         struct ext_def *d = &x->defs[k];
         d->src[0] = base.state >= XS_DEF32 ? (int32_t)base.def : -1;
         d->src[1] = index.state >= XS_DEF32 ? (int32_t)index.def : -1;
+        d->src_cmp32[0] = base.state >= XS_DEF32 && base.cmp32;
+        d->src_cmp32[1] = index.state >= XS_DEF32 && index.cmp32;
     }
     r.state = narrow ? XS_DEF32 : XS_DEF;
     r.def = (uint32_t)k;
@@ -39742,12 +39757,17 @@ static void ext_read(armlint_extend *x, struct ext_reg r, unsigned width,
         d->wide_addr[kind] = addr;
         d->wide_name[kind] = e->mnem;
     }
+    if (kind == XW_INDEX && r.cmp32 && !d->chk) {
+        d->chk = true;
+        d->chk_addr = addr;
+        d->chk_name = e->mnem;
+    }
 }
 
 static struct ext_reg ext_state_of(const struct ext_regs *s, unsigned reg)
 {
     if (reg >= EXT_GPRS) {
-        return (struct ext_reg) {XS_ZERO, 0};
+        return (struct ext_reg) {XS_ZERO, 0, 0};
     }
     return s->regs[reg];
 }
@@ -39773,6 +39793,31 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
             x->defs[x->sx[o->reg] - 1].sbound = true;
         }
     }
+    // An ordered 32-bit compare marks its operand wherever this state
+    // holds it, so that the mark reaches the index use through a copy
+    // or a reload.
+    if ((e->flags & XI_CMP) != 0) {
+        for (unsigned i = 0; i < e->nreads; i++) {
+            const struct ext_op *o = &e->reads[i];
+            if (o->width != 32 || o->reg >= EXT_GPRS
+                    || s->regs[o->reg].state < XS_DEF32) {
+                continue;
+            }
+            struct ext_reg c = s->regs[o->reg];
+            for (int g = 0; g < EXT_GPRS; g++) {
+                if (s->regs[g].state == c.state && s->regs[g].def == c.def) {
+                    s->regs[g].cmp32 = 1;
+                }
+            }
+            for (int k = 0; k < EXT_SLOTS; k++) {
+                struct ext_slot *sl = &s->slots[k];
+                if (sl->base != 0 && sl->r.state == c.state
+                        && sl->r.def == c.def) {
+                    sl->r.cmp32 = 1;
+                }
+            }
+        }
+    }
     uint32_t sx_new = 0;
     if ((e->word & 0xFFFFFC00u) == 0x93407C00u) {       // SXTW
         struct ext_reg from = s->regs[(e->word >> 5) & 31u];
@@ -39788,7 +39833,7 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
     }
     // The frame slots: a 64-bit store fills one, a 64-bit load reads it
     // back, and a 32-bit load reads its low half.
-    struct ext_reg loaded[2] = {{XS_UNKNOWN, 0}, {XS_UNKNOWN, 0}};
+    struct ext_reg loaded[2] = {{XS_UNKNOWN, 0, 0}, {XS_UNKNOWN, 0, 0}};
     bool found[2] = {false, false};
     if (e->mem_base != 0 && e->mem_any && e->mem_store) {
         ext_slot_drop_base(s, e->mem_base);
@@ -39825,7 +39870,7 @@ static void ext_step(armlint_extend *x, const struct ext_insn *e,
         const struct ext_write *w = &e->writes[i];
         struct ext_reg a = ext_state_of(s, w->src);
         struct ext_reg b = ext_state_of(s, w->src2);
-        struct ext_reg none = {XS_UNKNOWN, 0};
+        struct ext_reg none = {XS_UNKNOWN, 0, 0};
         struct ext_reg r = none;
         switch (w->how) {
         case XH_W:
@@ -39962,6 +40007,10 @@ static void ext_record(armlint_extend *x, unsigned kind,
     }
     f->wide_addr = d->wide_addr[w];
     f->wide_name = d->wide_name[w];
+    if (kind == ARMLINT_EXTEND_CHECKED) {
+        f->wide_addr = d->chk_addr;
+        f->wide_name = d->chk_name;
+    }
     if (x->func != NULL && x->func_copy == NULL) {
         if (x->nnames == x->capnames) {
             size_t cap = x->capnames ? 2 * x->capnames : 64;
@@ -40009,6 +40058,12 @@ static void ext_judge(armlint_extend *x)
                     sd->wide_name[w] = d->name;
                     changed = true;
                 }
+                if (w == XW_INDEX && d->src_cmp32[k] && !sd->chk) {
+                    sd->chk = true;
+                    sd->chk_addr = d->addr;
+                    sd->chk_name = d->name;
+                    changed = true;
+                }
             }
         }
         if (!changed) {
@@ -40034,7 +40089,7 @@ static void ext_judge(armlint_extend *x)
         // see the upper half (the int64 index a double converts to,
         // checked against a bound before its low half is compared to a
         // length).
-        if (d->cmp32 && !d->cmp64 && d->wide[XW_INDEX]) {
+        if (d->chk && !d->cmp64) {
             ext_record(x, ARMLINT_EXTEND_CHECKED, d, XW_INDEX);
         } else if (d->wide[XW_INDEX]) {
             ext_record(x, ARMLINT_EXTEND_INDEX, d, XW_INDEX);
@@ -40073,6 +40128,87 @@ static int ext_cmp_cond(const struct ext_insn *dec, size_t i, size_t n)
         return (int)cond;
     }
     return -1;
+}
+
+struct ext_callsite {
+    uint32_t at;
+    int32_t delta;      // the callee, in words from the region's start
+    uint8_t cls;        // 2 nothing can follow, 1 a branch target, 0 code
+};
+
+static int ext_callsite_cmp(const void *a, const void *b)
+{
+    const struct ext_callsite *x = a, *y = b;
+    return x->delta < y->delta ? -1 : x->delta > y->delta;
+}
+
+// A JIT's calls that do not return -- a trap, a deoptimization exit --
+// stand in rows after the code, and what follows the row is whatever
+// out-of-line code was emitted next. Control that fell through one
+// would carry the state of an unrelated path there, and back into the
+// function. A callee is taken not to return when one BL to it is
+// followed by another BL or by no instruction, and none is followed
+// by code only it can reach.
+static void ext_noreturn(struct ext_insn *dec, const int32_t *target,
+                         size_t n)
+{
+    size_t nc = 0;
+    for (size_t i = 0; i < n; i++) {
+        nc += (dec[i].flags & XI_BAD) == 0
+            && (dec[i].word & 0xFC000000u) == 0x94000000u;
+    }
+    uint8_t *reached = nc != 0 ? calloc(n, 1) : NULL;
+    struct ext_callsite *c = nc != 0 ? malloc(nc * sizeof(*c)) : NULL;
+    if (reached == NULL || c == NULL) {
+        free(reached);
+        free(c);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (target[i] >= 0) {
+            reached[target[i]] = 1;
+        }
+    }
+    nc = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t w = dec[i].word;
+        if ((dec[i].flags & XI_BAD) != 0
+                || (w & 0xFC000000u) != 0x94000000u) {
+            continue;
+        }
+        bool bl_next = i + 1 < n && (dec[i + 1].flags & XI_BAD) == 0
+            && (dec[i + 1].word & 0xFC000000u) == 0x94000000u;
+        bool bl_prev = i > 0 && (dec[i - 1].flags & XI_BAD) == 0
+            && (dec[i - 1].word & 0xFC000000u) == 0x94000000u;
+        c[nc].at = (uint32_t)i;
+        c[nc].delta = (int32_t)i
+            + (int32_t)(((w & 0x03FFFFFFu) ^ 0x02000000u) - 0x02000000u);
+        if (i + 1 == n || (dec[i + 1].flags & XI_BAD) != 0 || bl_next) {
+            c[nc].cls = 2;
+        } else if (reached[i + 1]) {
+            c[nc].cls = bl_prev ? 2 : 1;    // the last of a row
+        } else {
+            c[nc].cls = 0;
+        }
+        nc++;
+    }
+    qsort(c, nc, sizeof(*c), ext_callsite_cmp);
+    for (size_t i = 0; i < nc; ) {
+        size_t j = i;
+        bool sure = false, returns = false;
+        for (; j < nc && c[j].delta == c[i].delta; j++) {
+            sure |= c[j].cls == 2;
+            returns |= c[j].cls == 0;
+        }
+        if (sure && !returns) {
+            for (size_t k = i; k < j; k++) {
+                dec[c[k].at].flags |= XI_NOFALL;
+            }
+        }
+        i = j;
+    }
+    free(reached);
+    free(c);
 }
 
 // Analyze the n words at code as one control-flow graph: decode them,
@@ -40166,6 +40302,10 @@ static void ext_region(armlint_extend *x, csh handle, cs_insn *scratch,
             target[i] = (int32_t)(t / 4);
             lead[t / 4] |= 1;
         }
+    }
+    if ((x->features & (ARMLINT_FEATURE_V8POOL
+                        | ARMLINT_FEATURE_SPIDERMONKEY)) != 0) {
+        ext_noreturn(dec, target, n);
     }
     size_t nb = 0;
     for (size_t i = 0; i < n; i++) {

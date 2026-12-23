@@ -569,7 +569,7 @@ with one kind added, and it replaces the lint scan.
 
 | Kind | The definition | Its readers |
 | --- | --- | --- |
-| `checked` | a 64-bit write | compared for order as 32 bits and used as a 64-bit address index, with no 64-bit compare of it anywhere |
+| `checked` | a 64-bit write | compared for order as 32 bits and then used as a 64-bit address index, with no 64-bit compare of it anywhere |
 | `index` | a 64-bit write | read as 32 bits and as a 64-bit address index |
 | `base` | a 64-bit write | read as 32 bits and as a 64-bit address base |
 | `arith` | a 64-bit write | read as 32 bits and as another 64-bit operand |
@@ -619,6 +619,9 @@ Unlike the lint scan this is a heuristic with false positives.
 * A64 cannot always put a base and an index in one memory operand, so
   an address formed by `add` or a shift counts as an address for what
   it was formed from.
+* `checked` follows the paths: the 32-bit compare must reach the
+  index use, through a copy, a spill and reload, or an address formed
+  from the value. An index use that comes first is an `index` finding.
 * A 32-bit compare makes a finding `checked` only when the first
   reader of its flags is an ordered condition. One read by `eq` or
   `ne` tests for a sentinel or a type and bounds nothing.
@@ -631,6 +634,13 @@ Unlike the lint scan this is a heuristic with false positives.
   check the address use relies on.
 * A call forgets every register; under `-m aapcs64`, those the
   standard does not preserve.
+* In a JIT dump (`-m v8`, `-m spidermonkey`) a callee is taken not
+  to return when one `bl` to it is followed by another `bl` or by no
+  instruction, and none is followed by code only it can reach: the
+  rows of trap and deoptimization exits after the code. Control that
+  fell through one would carry its path's frame slots into the
+  out-of-line code emitted next, and from there back into the
+  function.
 * Under `-m v8`, `orr`/`add` of the cage base in x28 is an extension,
   a 32-bit store says nothing about the width of what it stores (every
   tagged field is stored that way), and a call that follows a push
@@ -643,12 +653,12 @@ objects of a `--perf-prof` dump through `tools/perfjit2elf.py`):
 ```console
 $ ./armlint -m v8 -z jit.elf | grep -v ' from '
 extension audit: 9873484 instructions, 341612 undecodable words skipped
-  definitions tracked: 1159652 64-bit, 1301732 32-bit
-  checked        3  64-bit write compared as 32 bits and used as a 64-bit address index
-  index         56  64-bit write read as 32 bits and as a 64-bit address index
-  base       10565  64-bit write read as 32 bits and as a 64-bit address base
-  arith       3775  64-bit write read as 32 bits and as a 64-bit operand
-  signed        16  32-bit write read sign-extended and as a 64-bit address
+  definitions tracked: 1159639 64-bit, 1301547 32-bit
+  checked        0  64-bit write compared as 32 bits and used as a 64-bit address index
+  index         50  64-bit write read as 32 bits and as a 64-bit address index
+  base       10531  64-bit write read as 32 bits and as a 64-bit address base
+  arith       3780  64-bit write read as 32 bits and as a 64-bit operand
+  signed        14  32-bit write read sign-extended and as a 64-bit address
 ```
 
 Rewriting every `mov wD, wS` in that dump as `mov xD, xS` -- what a
@@ -657,7 +667,7 @@ selector that elided each explicit zero-extension would emit -- changes
 from `smull`, which the report names `smaddl`, and 13 from `add`) and
 330 `arith` ones. At the other sites the audit says nothing: where the
 source is a 32-bit write the elision is correct, and where the scan
-had lost the source it cannot tell. `checked` stays at 3: V8
+had lost the source it cannot tell. `checked` stays at 0: V8
 bounds-checks these indices with a 64-bit compare, which a wrong upper
 half fails.
 
@@ -666,12 +676,12 @@ The absolute counts are noisier than the diff:
 * **`base` and `arith` are mostly tagged values.** With pointer
   compression a tagged value is compared and Smi-untagged at 32 bits
   and dereferenced at 64, by design.
-* **None of the 3 `checked` findings was confirmed as a missing
-  extension.** Each reaches its two readers through reloads of frame
-  slots, where the "may" meet keeps a value alive in a slot the
-  allocator has since reused; they were not all traced to the end. A
-  call that does not return (a deoptimization exit) also falls
-  through in this graph.
+* **`checked` is empty on that dump and 2 on a full one** (JetStream
+  3 on a Raspberry Pi 5, 34M instructions, V8 16.2), both in one Wasm
+  function and neither confirmed as a missing extension. Before the
+  compare had to reach the index use, and before the trap rows ended
+  their paths, the two dumps reported 3 and 9, every one that was
+  read a frame slot the allocator had reused.
 * **Most `signed` findings are dead paths of a generic lowering.**
   TurboFan loads a field whose representation is Smi at 32 bits, with
   no decompression, and converts it to an array index with a sequence
@@ -680,10 +690,7 @@ The absolute counts are noisier than the diff:
   undecompressed value, on a path the field's representation rules
   out. The machine code does not say so, and a compressed pointer
   dereferenced without the cage base is what a real bug would look
-  like, so the audit reports them: 20 of the 30 in a full JetStream 3
-  dump from a Raspberry Pi 5 (34M instructions, V8 16.2), where
-  `checked` is 9, all in Wasm code; the three that were read are
-  stale slots.
+  like, so the audit reports them: 20 of the 27 in the full dump.
 * **Compiled C and C++ report the counters a compiler widened** to 64
   bits and compares as the `int` they were declared. Debian 13's
   binaries on a Raspberry Pi 5:
@@ -693,9 +700,9 @@ The absolute counts are noisier than the diff:
 | libc.so.6 | 293,425 | 10 | 45 | 59 | 358 | 0 |
 | libcrypto.so.3 | 693,387 | 16 | 17 | 24 | 465 | 1 |
 | python3.13 | 805,366 | 19 | 36 | 188 | 867 | 0 |
-| libLLVM.so.19.1 | 13,666,260 | 120 | 692 | 5,801 | 19,390 | 21 |
-| libxul.so | 29,248,757 | 373 | 4,421 | 9,824 | 25,571 | 39 |
-| chromium | 43,674,098 | 110 | 8,909 | 42,805 | 89,537 | 83 |
+| libLLVM.so.19.1 | 13,666,260 | 116 | 696 | 5,801 | 19,390 | 21 |
+| libxul.so | 29,248,757 | 341 | 4,453 | 9,824 | 25,571 | 39 |
+| chromium | 43,674,098 | 102 | 8,917 | 42,805 | 89,537 | 83 |
 
 Limitations:
 

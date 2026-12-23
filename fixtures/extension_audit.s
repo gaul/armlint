@@ -192,3 +192,28 @@ _masked:
     ldr     w9, [x0, x3, lsl #2]
     add     x0, x5, x6
     ret
+
+    .globl  _checked_later
+_checked_later:
+    // Not checked: the compare does not reach the index use, which
+    // came first. The definition is an index finding.
+    fcvtzs  x1, d0              // flagged: index
+    ldr     w0, [x0, x1, lsl #2]
+    cmp     w1, w2
+    b.hs    1f
+    add     w0, w0, #1
+1:  ret
+
+    .globl  _checked_reload
+_checked_reload:
+    // The compare reaches the index use through a spill, a reload and
+    // an address formed by a shift.
+    fcvtzs  x1, d0              // flagged: checked
+    str     x1, [sp, #8]
+    cmp     w1, w2
+    b.hs    1f
+    ldr     x3, [sp, #8]
+    lsl     x4, x3, #2
+    add     x4, x4, #8
+    ldr     w0, [x0, x4]
+1:  ret

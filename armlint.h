@@ -5201,9 +5201,9 @@ uint64_t armlint_registers_stack(const armlint_registers *registers,
 //
 //   * a 64-bit write read both as 32 bits (a W operand, a UXTW or
 //     SXTW operand, a 32-bit store) and as 64 bits, worst first:
-//     compared for order as 32 bits and used as a 64-bit address
-//     index with no 64-bit compare of it anywhere, then any index,
-//     base or operand;
+//     compared for order as 32 bits and then, on a path the compare
+//     reaches, used as a 64-bit address index, with no 64-bit compare
+//     of it anywhere; then any index, base or operand;
 //   * a 32-bit write read both sign-extended (SXTW, an SXTW operand)
 //     and as the base or index of a 64-bit address, which takes it
 //     zero-extended: the two differ once bit 31 is set.
@@ -5228,8 +5228,8 @@ typedef struct armlint_extend armlint_extend;
 
 enum {
     ARMLINT_EXTEND_CHECKED,     // compared for order as 32 bits (a check
-                                // that misses the upper half) and used
-                                // as a 64-bit index
+                                // that misses the upper half) and then
+                                // used as a 64-bit index
     ARMLINT_EXTEND_INDEX,       // read as 32 bits and as a 64-bit index
     ARMLINT_EXTEND_BASE,        // read as 32 bits and as a 64-bit base
     ARMLINT_EXTEND_ARITH,       // read as 32 bits and as another
