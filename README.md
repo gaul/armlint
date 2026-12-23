@@ -479,6 +479,7 @@ describes each.
 | `defuse` | profiles block-local def-to-use distances and multi-instruction redundancies |
 | `shapescan.py`, `addpairscan.py` | size a named candidate check with its real operand and range conditions |
 | `rwfuzz` | runs each finding's rewrite natively against the original (`make rwfuzz-test`) |
+| `ubench`, `ubench_table.py` | time kernels in core cycles per core: fusion, shifted operands, pairs, forwarding (`make tools/ubench`, AArch64 Linux) |
 | `tblgen_probe`, `tblgen_audit.py` | check the flag and register model against LLVM's instruction definitions |
 | `v8dump2elf.py`, `smdump2elf.py`, `jscdump2elf.py`, `perfjit2elf.py` | turn a JIT's code dumps into an ELF object the driver scans |
 | `weigh_findings.py` | weights findings by a `perf` profile |

@@ -5,5 +5,6 @@ libarmlint.a
 tools/pairscan
 tools/defuse
 tools/rwfuzz
+tools/ubench
 tools/tblgen_probe
 tools/*.dSYM/

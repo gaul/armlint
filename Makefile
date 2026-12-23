@@ -71,6 +71,14 @@ tools/pairscan: tools/pairscan.c
 tools/defuse: tools/defuse.c
 	$(CC) $(CFLAGS) $(CAPSTONE_CFLAGS) $< $(CAPSTONE_LIBS) -o $@
 
+# ubench times microbenchmark kernels (tools/ubench_kernels.S) in core
+# cycles: what a rewrite or a tuning assumption is worth on one core; see
+# tools.md. Linux on AArch64 only, needs no Capstone, and is not part of
+# `tools`.
+tools/ubench: tools/ubench.c tools/ubench.h tools/ubench_kernels.S
+	$(CC) -O2 -g -Wall -Wextra -Itools tools/ubench.c tools/ubench_kernels.S \
+		-lm -o $@
+
 # Drives the check registry itself, so it links the library.
 tools/rwfuzz: tools/rwfuzz.c libarmlint.a armlint.h
 	$(CC) $(CFLAGS) $(CAPSTONE_CFLAGS) -I. $< libarmlint.a $(CAPSTONE_LIBS) -lm -o $@
@@ -99,6 +107,7 @@ clean:
 		tools/pairscan \
 		tools/defuse \
 		tools/rwfuzz \
+		tools/ubench \
 		tools/tblgen_probe \
 		*.o
 

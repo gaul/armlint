@@ -63,6 +63,141 @@ the findings do not cover: in the run above the hottest avoidable
 sequence, a double-to-int32 conversion with its slow-path call
 inline, was no finding at all.
 
+## Microbenchmarks
+
+A finding is a rewrite armlint can prove equivalent, not one it can
+prove faster, and what a core fuses, forwards or renames away differs
+from core to core. `tools/ubench` (`make tools/ubench`, on AArch64
+Linux; it needs no Capstone) times such questions in core cycles. It is
+a port of x86lint's tool of the same name.
+
+The kernels are in `tools/ubench_kernels.S`. A kernel is a loop whose
+body is the code under test, unrolled to 16 or 32 operations; the
+kernels of one *group* are the variants of one question, and the first
+is the baseline. The file's header says how to add a group: a body
+macro and one `KERNEL` line per variant, which also registers it. Each
+repetition times every variant of a group once, in a fresh random
+order, and the report gives each variant's cycles per operation and the
+median over repetitions of its ratio to the baseline *in the same
+repetition*, so a clock that moves between repetitions -- a neighbour
+on a shared host, a governor -- cancels. Every kernel also runs with
+its loop at each of eight offsets in a 64-byte line (`-a`), from copies
+in an executable buffer.
+
+Time is `CLOCK_MONOTONIC_RAW`, converted to core cycles by a
+calibration kernel, a chain of dependent register `ADD`s at one cycle
+each, timed before and after every group in every repetition. That
+needs no performance counters: of the hosts below the Apple M1 under
+Asahi and the Cortex-A725 and A720 gave none. Where `perf_event_open`
+works ubench reads user-mode cycles too, as a check: the chain counts
+1.000 cycles per `ADD` on the Cortex-X925, the Neoverse V3AE and the
+eMAG, and the calibrated cycles sit within 0.1% of the counted ones at
+the median. `-c CPU` pins the run, which on a big.LITTLE system picks
+the core kind; the `# cpu` line names the core from its MIDR.
+
+```
+tools/ubench -l                  # groups and kernels
+tools/ubench -c 7 fuse addr_lsl  # groups by name prefix, pinned to CPU 7
+tools/ubench -c 7 -t > x925.tsv  # every group, as a table
+tools/ubench_table.py [-r] [GROUP] tools/ubench_results/*.tsv
+```
+
+`tools/ubench_results/` holds one `-t` run per core kind, taken
+2026-12-23 on the GCC Compile Farm (cfarm107 for the Cortex-X925 and
+A725, cfarm30 for the A720 and A520, cfarm109 for the Neoverse V3AE,
+cfarm103 for the Apple M1, cfarm185 for the eMAG). They are single runs
+on shared machines, of 21 repetitions by 8 offsets each; the A720's is
+a second run, the first having been taken while its clock moved
+between 0.7 and 2.5 GHz, which left a dozen cells off by more than the
+pairing could absorb. A
+representative part, in cycles per operation, median over the offsets:
+
+| group / kernel | X925 | A725 | A720 | A520 | V3AE | Firestorm | Icestorm | eMAG |
+|---|---|---|---|---|---|---|---|---|
+| `fuse_cmp_bcc` adjacent | 0.62 | 1.03 | 1.03 | 2.53 | 0.69 | 0.86 | 1.77 | 2.53 |
+| `fuse_cmp_bcc` split | 0.76 | 1.42 | 1.47 | 2.53 | 1.00 | 1.01 | 2.03 | 2.54 |
+| `fuse_adds_bcc` adjacent | 0.76 | 1.42 | 1.46 | 2.53 | 0.77 | 0.85 | 1.77 | 2.53 |
+| `fuse_add_cbz` adjacent | 0.76 | 1.42 | 1.46 | 2.53 | 1.00 | 0.86 | 1.77 | 2.54 |
+| `fuse_cmp_csel` adjacent | 0.82 | 1.52 | 1.52 | 3.03 | 1.06 | 1.01 | 2.03 | 3.03 |
+| `fuse_cmp_csel` split | 0.81 | 1.52 | 1.52 | 3.02 | 1.00 | 1.01 | 2.03 | 3.03 |
+| `fuse_cmpw_cselw` adjacent | 0.94 | 1.27 | 1.27 | 3.03 | 0.73 | 1.01 | 2.03 | 3.03 |
+| `fuse_cmpw_cselw` split | 0.80 | 1.52 | 1.52 | 3.02 | 1.00 | 1.01 | 2.03 | 3.03 |
+| `fuse_aese_aesmc` adjacent | 2.00 | 2.00 | 2.00 | 3.99 | 2.00 | 3.25 | 3.00 | 7.00 |
+| `fuse_aese_aesmc` split | 4.00 | 4.00 | 4.00 | 6.00 | 4.00 | 5.00 | 5.00 | 7.00 |
+| `alu_lsl` reg | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| `alu_lsl` lsl4 | 1.00 | 1.00 | 1.00 | 2.00 | 1.00 | 2.00 | 2.00 | 2.00 |
+| `alu_lsl` lsl5 | 2.00 | 2.00 | 2.00 | 2.00 | 2.00 | 2.00 | 2.00 | 3.00 |
+| `addr_lsl` h_lsl0 | 4.00 | 4.00 | 4.00 | 2.98 | 4.29 | 4.00 | 4.00 | 5.00 |
+| `addr_lsl` h_lsl1 | 4.00 | 4.00 | 4.00 | 3.00 | 4.28 | 4.00 | 4.00 | 6.00 |
+| `pair_align_store` stp_16 | 0.50 | 0.50 | 0.50 | 1.00 | 0.50 | 0.50 | 1.00 | 2.00 |
+| `pair_align_store` stp_8 | 0.50 | 0.50 | 0.50 | 3.10 | 0.50 | 0.50 | 1.00 | 2.00 |
+| `pair_align_store` str2_8 | 1.00 | 1.00 | 1.00 | 1.99 | 1.00 | 1.00 | 2.00 | 2.00 |
+| `pair_fwd_q` str2_ldr2 | 7.93 | 6.04 | 6.05 | 5.05 | 6.88 | 5.00 | 6.00 | 11.00 |
+| `pair_fwd_q` stp_ldr2 | 8.24 | 10.00 | 10.00 | 5.07 | 7.53 | 5.00 | 6.00 | 11.00 |
+| `forward` x_x | 5.74 | 5.00 | 5.00 | 3.99 | 5.32 | 4.58 | 5.62 | 4.50 |
+| `forward` x_b3 | 5.73 | 11.02 | 11.02 | 3.99 | 10.51 | 4.58 | 5.62 | 4.50 |
+| `forward` b_x | 5.90 | 5.06 | 5.07 | 3.95 | 10.57 | 4.62 | 5.62 | 27.00 |
+| `cross_load` aligned | 0.25 | 0.42 | 0.42 | 0.56 | 0.33 | 0.33 | 0.50 | 1.00 |
+| `cross_load` page | 0.50 | 20.54 | 16.01 | 2.00 | 0.67 | 0.51 | 0.50 | 3.00 |
+| `cross_store` page | 14.04 | 8.00 | 8.00 | 3.01 | 12.65 | 0.50 | 1.00 | 2.00 |
+
+What they say, against the tuning features LLVM's
+`AArch64Processors.td` gives these cores (checkout `cf95bf6ec909`):
+
+* **Compare and branch.** `CMP`, `CMN` and `TST` fuse with `B.cond` on
+  every out-of-order Arm core measured and on both M1 cores; the A520
+  and the eMAG fuse nothing. LLVM's Cortex-X925 entry lacks
+  `cmp-bcc-fusion`, and the X925 fuses the pair (0.62 against 0.76).
+  A flag-setting `ADDS` or `ANDS` that keeps its result, and `ADD` or
+  `AND` before `CBZ`, `CBNZ` or `TBNZ`, fuse on the M1 only.
+* **Compare and select.** LLVM gives `fuse-csel` and `fuse-cset` to all
+  five big Arm cores here and `fuse-csel` to the M1, and its predicate
+  admits both widths. Measured, the 32-bit pair fuses on the A725, A720
+  and V3AE, the 64-bit pair fuses nowhere, and the M1 fuses neither. A
+  chain through the pair is two cycles everywhere, adjacent or split,
+  so the fusion saves a micro-op and no latency. On the X925 the
+  adjacent 32-bit pair is slower than the split one in this kernel
+  (0.94 against 0.80, in both the `csel` and the `cset` group); that is
+  not understood.
+* **`ADRP`+`ADD` and `MOVZ`+`MOVK`** show no difference adjacent or
+  split on any core but Icestorm (`MOVZ`+`MOVK`, 1.53 against 1.69). The
+  kernels bound a pair by rename width or ALU ports, so a fusion that
+  saves neither would not show.
+* **Shifted operands.** `ADD` with `LSL` of 1 to 4 is free on the X925,
+  A725, A720 and V3AE and costs a cycle on the A520, both M1 cores and
+  the eMAG; larger shifts, `ASR`, and any extended operand (`UXTW`,
+  `SXTW`, even unshifted) cost a cycle everywhere but the eMAG's
+  unshifted `UXTW`. In an address, `LSL` of 1, 2 or 3 matching the
+  access size is free on everything measured except the eMAG's
+  `LSL #1`; `LSL #4` on a 16-byte load costs about a cycle on every
+  core but the A520, which is what the separate `LSL` would cost. No
+  core LLVM marks `addr-lsl-slow-14` was reachable. A split `LSL` and
+  load is never faster than the folded form.
+* **Pairs.** On the A520 an `STP` of X registers at 8 mod 16 takes 3.1
+  cycles where two `STR`s take 2.0 and the aligned pair 1.0; LLVM has
+  `stp-aligned-only` for the Ampere-1 family alone. On the A725 and
+  A720 a load of either half of an `STP` of Q registers does not
+  forward (10 cycles against 6 after two `STR`s).
+* **Forwarding and placement.** A narrow load inside a wider store, or
+  a wide load over a narrow one, fails to forward on the A725, A720 and
+  V3AE in one direction or both, on the X925 only when the narrow store
+  is not at the load's first byte, and never on the A520 or the M1; the
+  eMAG takes 27 cycles. A page-crossing load costs 16 to 20 cycles on
+  the A720 and A725 and a page-crossing store 8 to 14 on every big Arm
+  core; a misaligned access inside a line is free except a 16-byte
+  store on the A520 and an 8-byte store on the eMAG.
+* **Zeroing and moves.** `MOV x, #0` and `MOV x, xzr` break the
+  dependency on every core; `EOR x, x, x` does on none. `MOV` between X
+  registers is mostly eliminated on the out-of-order Arm cores and the
+  M1 and not at all on the A520 or eMAG; `FMOV d, d` is eliminated
+  nowhere.
+
+Not covered: the Cortex-A76 and Neoverse N1 hosts (cfarm423 to 426)
+refused connections on the day, so the `addr-lsl-slow-14` list is
+untested, and one figure is unexplained: on the X925 and V3AE two
+16-byte stores to the first 32 bytes of a page take 3 cycles where the
+same stores 16 bytes on take 1 (`pair_store_q`).
+
 ## Mining tools
 
 `tools/` holds the research utilities that feed armlint's check
