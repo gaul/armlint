@@ -888,12 +888,41 @@ the compare reads. Cores that fuse the pair into one operation need
 the two adjacent, so the advice is a reordering and its worth depends
 on the core; see [compare split from its conditional branch or
 select](analyses.md#compare-split-from-its-conditional-branch-or-select--a-fusion).
+`-t CORE` names the core, and the audit then drops the finding that
+core does not reward.
 `shrinkwrap` reports a return that some path reaches having saved
 callee-saved registers and used none of them: the saves belong after
 the branch that takes that path. It reuses the frame model of the
 correctness audit and, like `fusion`, says nothing about how often
 the path runs; see [callee-saved registers saved on a path that uses
 none](analyses.md#callee-saved-registers-saved-on-a-path-that-uses-none--a-shrinkwrap).
+
+### The cores `-t` names
+
+`-t CORE` (`--tune CORE`) says which core the code is tuned for,
+spelled as `-mcpu` spells it. It changes only the audits whose advice
+is worth something on some cores and nothing on others, and it only
+removes findings: without it, or with `-t generic`, they report for
+any core that could gain. The last `-t` on the command line wins.
+
+| `-t` | `cmp`/`cmn`/`tst` + `b.cond` | 32-bit `cmp` + `csel`/`cset` |
+| --- | --- | --- |
+| `generic` | reported | reported |
+| `cortex-a520` | - | - |
+| `cortex-a720` | reported | reported |
+| `cortex-a725` | reported | reported |
+| `cortex-x925` | reported | - |
+| `neoverse-v3ae` | reported | reported |
+| `apple-m1` | reported | - |
+| `emag` | - | - |
+
+Each row is what [`tools/ubench`](tools.md#microbenchmarks) measured
+on that core, the adjacent pair against the split one, and not what
+the vendor's optimization guide or a compiler's tuning table says of
+it. The two disagree in places: Arm's guide for the Cortex-X925 lists
+`CMP + CSEL`, and LLVM enables that fusion for Apple's cores, where
+the timing shows no gain. A core is added to the table once it has
+been timed, so the ones missing are unmeasured, not known to differ.
 
 ## Immediate-misfit audit (`-a imm`, `--enable imm`)
 

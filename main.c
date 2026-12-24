@@ -5442,6 +5442,7 @@ enum option_id {
     OPT_JSON,
     OPT_ASSUME,
     OPT_ENABLE,
+    OPT_TUNE,
     OPT_SLICE,
     OPT_LIBPATH,
     OPT_HELP,
@@ -5493,6 +5494,10 @@ static const struct option_spec options[] = {
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
      "also run the pac, imm, const, correctness, fusion or\n"
      "shrinkwrap audit"},
+    {OPT_TUNE, "-t", "--tune", "CORE",
+     "the audits advise for CORE: generic, cortex-a520,\n"
+     "cortex-a720, cortex-a725, cortex-x925, neoverse-v3ae,\n"
+     "apple-m1 or emag"},
     {OPT_SLICE, "-s", "--slice", "SLICE",
      "the slice of a universal binary: all, INDEX or NAME"},
     {OPT_LIBPATH, "-L", "--library-path", "DIR",
@@ -6052,6 +6057,26 @@ int main(int argc, char **argv)
                 return 2;
             }
             break;
+        case OPT_TUNE: {
+            // Which core the audits advise for: a finding that asks
+            // for a reordering only some cores reward is dropped when
+            // this one was measured not to (see
+            // armlint_tune_features). The last -t wins.
+            unsigned tune;
+            if (!armlint_tune_features(value, &tune)) {
+                fprintf(stderr, "%s: unknown --tune core '%s' (known:",
+                    argv[0], value);
+                const char *name;
+                for (size_t k = 0;
+                        (name = armlint_tune_name(k)) != NULL; k++) {
+                    fprintf(stderr, "%s %s", k != 0 ? "," : "", name);
+                }
+                fprintf(stderr, ")\n");
+                return 2;
+            }
+            g_features = (g_features & ~ARMLINT_TUNE_MASK) | tune;
+            break;
+        }
         case OPT_SLICE:
             // Which ARM64 slice of a universal binary to scan: "all",
             // a fat_arch index, or a variant name such as arm64e.x1.

@@ -32566,6 +32566,48 @@ static bool fus_independent(const armlint_state *state, const cs_insn *insn,
     return !(state->fus_reads_sp && insn_writes_sp(op));
 }
 
+// The cores -t names and what each was measured not to do: adjacent
+// against split pairs under tools/ubench, the tables in
+// tools/ubench_results/. A core is listed once it has been timed.
+//   cmp + b.cond, cycles per pair adjacent and split: X925 0.62 and
+//   0.76, A725 and A720 1.03 and 1.4x, V3AE 0.69 and 1.00, M1 0.86 and
+//   1.01 (Firestorm), 1.77 and 2.03 (Icestorm); A520 2.53 and eMAG
+//   2.53 either way.
+//   cmp w + csel w: A725 and A720 1.27 and 1.52, V3AE 0.73 and 1.00;
+//   X925 0.94 and 0.80, slower adjacent; M1, A520 and eMAG the same
+//   either way.
+static const struct {
+    const char *name;
+    unsigned features;
+} tune_cores[] = {
+    { "generic", 0 },
+    { "cortex-a520",
+      ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT },
+    { "cortex-a720", 0 },
+    { "cortex-a725", 0 },
+    { "cortex-x925", ARMLINT_TUNE_NO_CMP_SELECT },
+    { "neoverse-v3ae", 0 },
+    { "apple-m1", ARMLINT_TUNE_NO_CMP_SELECT },
+    { "emag", ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT },
+};
+
+bool armlint_tune_features(const char *core, unsigned *features)
+{
+    for (size_t i = 0; i < sizeof tune_cores / sizeof tune_cores[0]; i++) {
+        if (strcmp(core, tune_cores[i].name) == 0) {
+            *features = tune_cores[i].features;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *armlint_tune_name(size_t index)
+{
+    return index < sizeof tune_cores / sizeof tune_cores[0]
+        ? tune_cores[index].name : NULL;
+}
+
 bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out)
 {
@@ -32582,7 +32624,8 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
         // B.cond under a condition that reads a flag. BC.cond is left
         // out with the forms the fusion is not documented for.
         const char *name = NULL;
-        if ((op & 0xFF000010u) == 0x54000000u && (op & 0xEu) != 0xEu) {
+        if ((op & 0xFF000010u) == 0x54000000u && (op & 0xEu) != 0xEu
+                && !(state->features & ARMLINT_TUNE_NO_CMP_BRANCH)) {
             name = "compare split from its conditional branch "
                    "(fusion audit)";
         }
@@ -32595,7 +32638,8 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
         bool after_cmp = (state->fus_op & 0xFF800000u) == 0x71000000u
             || (state->fus_op & 0xFF200000u) == 0x6B000000u;
         if ((is_csel || is_cset) && after_cmp
-                && ((op >> 12) & 0xEu) != 0xEu) {
+                && ((op >> 12) & 0xEu) != 0xEu
+                && !(state->features & ARMLINT_TUNE_NO_CMP_SELECT)) {
             name = "compare split from its conditional select "
                    "(fusion audit)";
         }

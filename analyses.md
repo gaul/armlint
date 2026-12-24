@@ -5369,6 +5369,10 @@ audit)", only under `-a fusion`.
   every Apple core, Ampere1, A64FX and ThunderX2 and X3, and keeps the
   pair together when tuning for one of them; its generic tuning does
   not, and the scheduler is then free to hoist the compare.
+* `-t CORE` drops the findings the named core does not reward: both
+  on Cortex-A520 and Ampere eMAG, which fuse neither pair, and the
+  select on Cortex-X925 and Apple's M1. [The cores `-t`
+  names](modes.md#the-cores--t-names) has the table.
 * The window is three instructions between, the most a finding has
   lines to show.
 * The finding carries no edits: the rewrite is the window's own

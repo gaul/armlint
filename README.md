@@ -331,6 +331,7 @@ read wherever they stand among the files.
 | `--json` | the findings as a JSON document on stdout |
 | `-m FEATURE`, `--assume FEATURE` | the target has FEATURE: `cssc`, `lrcpc2`, `pauth`, `lse`, `cmpbr`, `sha3` or `fp16`; `v8` and `spidermonkey` name a JIT dump; `aapcs64` says calls and returns follow the standard |
 | `-a AUDIT`, `--enable AUDIT` | also run the `pac`, `imm`, `const`, `correctness`, `fusion` or `shrinkwrap` audit |
+| `-t CORE`, `--tune CORE` | the audits advise for CORE: `generic`, `cortex-a520`, `cortex-a720`, `cortex-a725`, `cortex-x925`, `neoverse-v3ae`, `apple-m1` or `emag` |
 | `-s SLICE`, `--slice SLICE` | the slice of a universal binary: `all`, INDEX or NAME |
 | `-L DIR`, `--library-path DIR` | with `-b`, find the libraries it loads in DIR (repeatable) and report their BTI and GCS markers |
 | `-h`, `--help` | print this table |
@@ -358,7 +359,10 @@ describes each.
 Pass `-a pac`, `-a imm`, `-a const`, `-a correctness`, `-a fusion` or
 `-a shrinkwrap` (`--enable`) for the audits, whose findings are review items rather
 than missed folds; they are among the modes in the table under
-[Implemented analyses](#implemented-analyses).
+[Implemented analyses](#implemented-analyses). Pass `-t CORE`
+(`--tune`) to keep the audits whose advice depends on the core to
+what that core was measured to reward; see [the cores `-t`
+names](modes.md#the-cores--t-names).
 
 By default armlint prints a summary: the opportunities by type, most
 frequent first, then the ten functions holding the most, then a total

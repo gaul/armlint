@@ -22874,6 +22874,68 @@ static void test_split_fusion_select(void)
     }
 }
 
+// -t: the tuning bits drop the finding the core does not reward, and
+// the table of cores gives each its bits.
+static void test_fusion_tune(void)
+{
+    static const uint32_t branch[] = {
+        0xEB01001Fu, 0xAA0303E9u, 0x5400004Bu, 0xD65F03C0u,
+    };                          // cmp x0, x1 ; mov x9, x3 ; b.lt ; ret
+    static const uint32_t select[] = {
+        0x6B01001Fu, 0xAA0303E9u, 0x1A85B083u, 0xD65F03C0u,
+    };                          // cmp w0, w1 ; mov x9, x3 ; csel ; ret
+    uint8_t b[16], s[16];
+    for (unsigned k = 0; k < 4; k++) {
+        write_le32(&b[4u * k], branch[k]);
+        write_le32(&s[4u * k], select[k]);
+    }
+    static const struct {
+        const char *core;
+        bool known;
+        int branch, select;
+    } cases[] = {
+        { "generic", true, 1, 1 },
+        { "cortex-a720", true, 1, 1 },
+        { "cortex-a725", true, 1, 1 },
+        { "neoverse-v3ae", true, 1, 1 },
+        { "cortex-x925", true, 1, 0 },
+        { "apple-m1", true, 1, 0 },
+        { "cortex-a520", true, 0, 0 },
+        { "emag", true, 0, 0 },
+        { "cortex-a53", false, 0, 0 },
+        { "", false, 0, 0 },
+    };
+    size_t known = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned tune = ~0u;
+        assert(armlint_tune_features(cases[i].core, &tune)
+               == cases[i].known);
+        if (!cases[i].known) {
+            assert(tune == ~0u);
+            continue;
+        }
+        known++;
+        assert((tune & ~ARMLINT_TUNE_MASK) == 0);
+        unsigned features = ARMLINT_AUDIT_FUSION | tune;
+        assert(run_named_features_check(b, sizeof b, features,
+                                        kSplitFusion) == cases[i].branch);
+        assert(run_named_features_check(s, sizeof s, features,
+                                        kSplitFusionSelect)
+               == cases[i].select);
+        // The bits alone report nothing.
+        assert(run_named_features_check(b, sizeof b, tune, kSplitFusion)
+               == 0);
+    }
+    // Every name in the table was tried above.
+    size_t names = 0;
+    while (armlint_tune_name(names) != NULL) {
+        unsigned tune;
+        assert(armlint_tune_features(armlint_tune_name(names), &tune));
+        names++;
+    }
+    assert(names == known);
+}
+
 static void test_const_audit(void)
 {
     uint8_t code[16];
@@ -28281,6 +28343,7 @@ int main(void)
     test_const_audit();
     test_split_fusion_pair();
     test_split_fusion_select();
+    test_fusion_tune();
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();

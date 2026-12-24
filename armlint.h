@@ -273,6 +273,30 @@ void armlint_state_reset(armlint_state *state);
 // check_frame_consistency.
 #define ARMLINT_AUDIT_SHRINKWRAP (1u << 21)
 
+// Tuning bits, in the same word: what the core the code is tuned for
+// does not do, so that an audit whose advice depends on the core
+// stays quiet where that core would not reward it. With none set the
+// audits report for any core that could gain. The CLI's -t CORE sets
+// them from armlint_tune_features.
+//
+// The core does not fuse CMP, CMN or TST with a following B.cond.
+#define ARMLINT_TUNE_NO_CMP_BRANCH (1u << 24)
+// The core does not fuse a 32-bit CMP with a following CSEL or CSET.
+#define ARMLINT_TUNE_NO_CMP_SELECT (1u << 25)
+
+#define ARMLINT_TUNE_MASK \
+    (ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT)
+
+// The tuning bits of the core named `core`, spelled as -mcpu spells
+// it, into *features. False for a name that is not in the table.
+// "generic" is in it and has no bits. The rows are what tools/ubench
+// measured on that core (tools/ubench_results/), not what a vendor's
+// guide or a compiler's tuning says of it.
+bool armlint_tune_features(const char *core, unsigned *features);
+// The table's names in order, NULL past the last, for a caller that
+// lists them.
+const char *armlint_tune_name(size_t index);
+
 // Enable ISA-extension-gated checks (a bitmask of ARMLINT_FEATURE_*).
 void armlint_state_set_features(armlint_state *state, unsigned features);
 

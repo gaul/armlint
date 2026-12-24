@@ -141,6 +141,10 @@ representative part, in cycles per operation, median over the offsets:
 | `cross_load` page | 0.50 | 20.54 | 16.01 | 2.00 | 0.67 | 0.51 | 0.50 | 3.00 |
 | `cross_store` page | 14.04 | 8.00 | 8.00 | 3.01 | 12.65 | 0.50 | 1.00 | 2.00 |
 
+The two fusion rows are the table behind `armlint -t CORE`, which
+keeps the fusion audit to what the named core rewards ([the cores
+`-t` names](modes.md#the-cores--t-names)).
+
 What they say, against the tuning features LLVM's
 `AArch64Processors.td` gives these cores (checkout `cf95bf6ec909`):
 

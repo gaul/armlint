@@ -200,6 +200,7 @@ for pair in -v:--verbose -A:--all-bytes -i:--isa -r:--registers \
         -c:--constants -l:--literals -b:--bti -k:--linkage '-f g:--function g' '-f g:--function=g' \
         '-m cssc:--assume cssc' '-m cssc:--assume=cssc' \
         '-a imm:--enable imm' '-a imm:--enable=imm' \
+        '-t cortex-a520:--tune cortex-a520' '-t emag:--tune=emag' \
         '-s all:--slice all' '-s all:--slice=all'; do
     short=${pair%%:*}
     long=${pair#*:}
@@ -223,6 +224,7 @@ expect '^  -l, --literals'
 expect '^  -r, --registers'
 expect '^  -o, --offsets'
 expect '^  -z, --extensions'
+expect '^  -t, --tune CORE'
 run 0 -h
 expect 'usage:'
 run 2
@@ -237,6 +239,8 @@ run 2 -m spidermonkey -m aapcs64 two.o
 expect_err 'cannot be combined'
 run 2 --enable nosuch two.o
 expect_err 'unknown --enable audit'
+run 2 --tune nosuch two.o
+expect_err "unknown --tune core 'nosuch' .known: generic, cortex-a520,"
 run 2 --verbose=1 two.o
 expect_err 'takes no value'
 run 2 --function
