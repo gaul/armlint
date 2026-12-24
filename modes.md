@@ -882,7 +882,7 @@ than the code does; see [unwind
 information that does not match the
 code](analyses.md#unwind-information-that-does-not-match-the-code--a-correctness).
 `fusion` reports a `cmp`, `cmn` or `tst` that one to three
-instructions keep from the `b.cond` reading it, or a `cmp` from its
+instructions keep from the `b.cond` reading it, or a 32-bit `cmp` from its
 `csel` or `cset`, where none of them touches the flags or writes what
 the compare reads. Cores that fuse the pair into one operation need
 the two adjacent, so the advice is a reordering and its worth depends

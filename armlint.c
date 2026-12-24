@@ -32494,8 +32494,10 @@ bool check_movprfx_pair(armlint_state *state, const cs_insn *insn,
 //   csel  w3, w4, w5, lt        csel  w3, w4, w5, lt
 //
 // A compare also fuses with a conditional select, on fewer cores and
-// in fewer forms: there the model takes CMP alone, with CSEL of the
-// compare's width or with CSET of either.
+// in fewer forms: CMP alone, with CSEL of the compare's width or with
+// CSET of either, which is LLVM's model, and only a 32-bit CMP. The
+// 64-bit pair ran no faster adjacent than split on any core timed
+// with tools/ubench, the ones that fuse the 32-bit pair included.
 
 // Whether `op` is such a compare: an ADDS, SUBS or ANDS that discards
 // its result, immediate or unshifted register. Sets the GPRs it reads
@@ -32584,14 +32586,14 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
             name = "compare split from its conditional branch "
                    "(fusion audit)";
         }
-        // CSEL of the compare's width or CSET, after a CMP, under a
-        // condition that reads a flag. CSET is CSINC of the zero
-        // register with itself.
+        // CSEL of the compare's width or CSET, after a 32-bit CMP,
+        // under a condition that reads a flag. CSET is CSINC of the
+        // zero register with itself.
         bool is_csel = (op & 0x7FE00C00u) == 0x1A800000u
             && ((op ^ state->fus_op) >> 31) == 0;
         bool is_cset = (op & 0x7FFF0FE0u) == 0x1A9F07E0u;
-        bool after_cmp = (state->fus_op & 0x7F800000u) == 0x71000000u
-            || (state->fus_op & 0x7F200000u) == 0x6B000000u;
+        bool after_cmp = (state->fus_op & 0xFF800000u) == 0x71000000u
+            || (state->fus_op & 0xFF200000u) == 0x6B000000u;
         if ((is_csel || is_cset) && after_cmp
                 && ((op >> 12) & 0xEu) != 0xEu) {
             name = "compare split from its conditional select "

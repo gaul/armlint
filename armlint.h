@@ -1030,8 +1030,8 @@ bool check_imm_misfit_audit(armlint_state *state, const cs_insn *insn,
 // Fusion audit (opt-in, ARMLINT_AUDIT_FUSION / -a fusion): CMP, CMN
 // or TST (immediate or unshifted register), then one to three
 // instructions that neither touch the flags nor write a register the
-// compare reads, then the B.cond; or, after a CMP, the CSEL of its
-// width or the CSET. The finding spans all of them and carries no
+// compare reads, then the B.cond; or, after a 32-bit CMP, the CSEL of
+// its width or the CSET. The finding spans all of them and carries no
 // edits.
 bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
                              size_t offset, armlint_finding *out);

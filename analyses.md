@@ -5346,10 +5346,19 @@ audit)", only under `-a fusion`.
   it (`isCmpCSelPair`, `isCmpCSetPair`): the compare is a `cmp`, not
   a `cmn` or `tst`, and the select is a `csel` of the compare's
   width or a `cset` of either. `csinc`, `csinv`, `csneg` and their
-  other aliases are not fused and not reported. Everything between
-  the two is held to the same conditions as before a branch; the
-  select stays where it is, so what it reads and writes does not
-  matter. LLVM enables these two for Cortex-A78, A710, A715, A720,
+  other aliases are not fused and not reported.
+* Only a 32-bit `cmp` is reported before a select, which is narrower
+  than LLVM's model and than Arm's optimization guides, which list
+  `CMP + CSEL` and `CMP + CSET` without a width. Timed with
+  [`tools/ubench`](tools.md#microbenchmarks), the 32-bit pair runs
+  faster adjacent than split on Cortex-A720, Cortex-A725 and Neoverse
+  V3AE (1.27 cycles against 1.52, and 0.73 against 1.00), and the
+  64-bit pair runs no faster adjacent on those three or on any other
+  core timed. On Cortex-X925 the 32-bit pair measured slower adjacent
+  (0.94 against 0.80), and on Apple's M1 neither width differs.
+* Everything between the two is held to the same conditions as before
+  a branch; the select stays where it is, so what it reads and writes
+  does not matter. LLVM enables these two for Cortex-A78, A710, A715, A720,
   A725, X4 and X925, Neoverse N2, N3, V1, V2 and V3, and `csel`
   alone for Apple cores from the A14 on.
 * The rewrite moves the compare down to the branch, which is the same
@@ -5370,9 +5379,11 @@ audit)", only under `-a fusion`.
   arm64 Linux kernel built by GCC 16.2 (0.2%), and 1 of 70,767 in
   `go`.
 * Counts for the select, with every `csel` and `cset` beside them:
-  5,882 of 36,637 in the same kernel (16%), 2,866 of 269,900 in
-  librustc_driver (1.1%), 384 of 7,992 in `go`, 19 of 2,142 in
-  `/bin/bash`, 13 of 1,816 in `dyld` and 9 of 1,370 in `ssh`.
+  868 of 269,900 in librustc_driver (0.3%), 15 of 2,142 in
+  `/bin/bash`, 7 of 1,816 in `dyld`, 5 of 1,370 in `ssh` and none of
+  7,992 in `go`. With the 64-bit compares these were 2,866, 19, 13, 9
+  and 384, and the kernel above had 5,882 of 36,637; it has not been
+  counted again.
 * Left out: the other fusion pairs, `aese` + `aesmc` and `adrp` +
   `add`.
 

@@ -1,29 +1,29 @@
 compare split from its conditional branch (fusion audit) at offset: 0x0 <_main>: -> cmp x0, x1 directly before the b.lt: they fuse only when adjacent (3 instructions)
   cmp x0, x1
   mov x9, x3
-  b.lt #0x12c
+  b.lt #0x144
 
 compare split from its conditional branch (fusion audit) at offset: 0xc <_main+0xc>: -> cmn w0, #1 directly before the b.eq: they fuse only when adjacent (3 instructions)
   cmn w0, #1
   ldr x10, [x2]
-  b.eq #0x12c
+  b.eq #0x144
 
 compare split from its conditional branch (fusion audit) at offset: 0x18 <_main+0x18>: -> tst x0, #0xff directly before the b.ne: they fuse only when adjacent (5 instructions)
   tst x0, #0xff
   add x11, x12, x13
   str x11, [sp, #8]
   lsl x14, x11, #2
-  b.ne #0x12c
+  b.ne #0x144
 
 compare split from its conditional branch (fusion audit) at offset: 0x2c <_main+0x2c>: -> cmp w4, w5 directly before the b.hi: they fuse only when adjacent (3 instructions)
   cmp w4, w5
   add w6, w4, w5
-  b.hi #0x12c
+  b.hi #0x144
 
-B.cond + CMP + B.cond foldable into CCMP + B.cond at offset: 0x34 <_main+0x34>: -> ccmp x15, x16, #0x8, ls ; b.lt 0x12c (3 instructions)
-  b.hi #0x12c
+B.cond + CMP + B.cond foldable into CCMP + B.cond at offset: 0x34 <_main+0x34>: -> ccmp x15, x16, #0x8, ls ; b.lt 0x144 (3 instructions)
+  b.hi #0x144
   cmp x15, x16
-  b.lt #0x12c
+  b.lt #0x144
 
 compare whose flags are overwritten unread at offset: 0x58 <_main+0x58>: -> delete; NZCV overwritten unread by adds x25, x3, x4 (1 instructions)
   tst x23, x24
@@ -33,8 +33,8 @@ compare split from its conditional select (fusion audit) at offset: 0xcc <_main+
   ldr x9, [x2]
   csel w3, w4, w5, lt
 
-compare split from its conditional select (fusion audit) at offset: 0xd8 <_main+0xd8>: -> cmp x6, #9 directly before the cset: they fuse only when adjacent (4 instructions)
-  cmp x6, #9
+compare split from its conditional select (fusion audit) at offset: 0xd8 <_main+0xd8>: -> cmp w6, #9 directly before the cset: they fuse only when adjacent (4 instructions)
+  cmp w6, #9
   mov x10, x11
   add x12, x13, #4
   cset w14, hi
@@ -54,4 +54,4 @@ Optimization opportunities by type:
 Optimization opportunities by function:
        9  _main
 
-9 optimization opportunities in 76 instructions
+9 optimization opportunities in 82 instructions

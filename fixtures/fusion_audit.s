@@ -93,7 +93,7 @@ _main:
     cmp     w0, w1
     ldr     x9, [x2]
     csel    w3, w4, w5, lt
-    cmp     x6, #9
+    cmp     w6, #9
     mov     x10, x11
     add     x12, x13, #4
     cset    w14, hi
@@ -115,11 +115,19 @@ _main:
     cmp     w0, w1
     mov     x9, x3
     csel    x3, x4, x5, lt
-    cmp     x6, x7
+    cmp     w6, w7
     mov     x22, x11
-    csinc   x21, x13, x14, ge
-    cmp     x23, x24
+    csinc   w21, w13, w14, ge
+    cmp     w23, w24
     mov     x15, x16
-    csetm   x25, lo
+    csetm   w25, lo
+
+    // Negative: a 64-bit compare, which fuses with a branch only.
+    cmp     x6, x7
+    mov     x26, x11
+    csel    x27, x13, x14, ge
+    cmp     x23, #9
+    add     x26, x26, #1
+    csel    x27, x27, x26, lo
 9:
     ret
