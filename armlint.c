@@ -25209,6 +25209,14 @@ bool check_ldp_stp_coalesce(armlint_state *state, const cs_insn *insn,
     bool zero_store = !is_load && !is_fp && !is_64bit && !is_sext
         && state->lsp_rt == 31u && rt == 31u;
 
+    // Two X stores through SP that the pair would put across a 16-byte
+    // boundary: on a core that -t says runs such an STP slower than
+    // the two STRs, they are better left as they are (see
+    // check_stp_across_boundary).
+    bool across_boundary = (state->features & ARMLINT_TUNE_STP_ALIGNED)
+        && !is_load && !is_fp && is_64bit && rn == 31u
+        && (low_off & 15) == 8;
+
     if ((forward || reverse)
             && state->lsp_is_sext == is_sext
             && state->lsp_is_fp == is_fp
@@ -25218,6 +25226,7 @@ bool check_ldp_stp_coalesce(armlint_state *state, const cs_insn *insn,
             && state->lsp_rn == rn
             && (!is_load || rt != state->lsp_rt)
             && pair_imm_ok
+            && !across_boundary
             && (!is_load || is_fp || state->lsp_rt != rn)) {
         // LDPSW always loads Xt with 4-byte transfer; SIMD&FP pairs
         // take their class letter and log2 size; otherwise the register
@@ -31909,6 +31918,7 @@ const armlint_check_fn armlint_check_registry[] = {
     check_branch_to_next,
     check_branch_over_branch,
     check_split_fusion_pair,
+    check_stp_across_boundary,
     check_branch_decided,
     check_csel_decided,
     check_lse_rmw,
@@ -32576,19 +32586,26 @@ static bool fus_independent(const armlint_state *state, const cs_insn *insn,
 //   cmp w + csel w: A725 and A720 1.27 and 1.52, V3AE 0.73 and 1.00;
 //   X925 0.94 and 0.80, slower adjacent; M1, A520 and eMAG the same
 //   either way.
+//   stp x at 8 modulo 16, cycles per pair against two str: A520 3.10
+//   and 2.00 (the aligned pair 1.00); every other core 0.50 against
+//   1.00, eMAG 2.00 and 2.00, Icestorm 1.00 and 2.00.
 static const struct {
     const char *name;
     unsigned features;
 } tune_cores[] = {
     { "generic", 0 },
     { "cortex-a520",
-      ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT },
-    { "cortex-a720", 0 },
-    { "cortex-a725", 0 },
-    { "cortex-x925", ARMLINT_TUNE_NO_CMP_SELECT },
-    { "neoverse-v3ae", 0 },
-    { "apple-m1", ARMLINT_TUNE_NO_CMP_SELECT },
-    { "emag", ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT },
+      ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT
+      | ARMLINT_TUNE_STP_ALIGNED },
+    { "cortex-a720", ARMLINT_TUNE_NO_STP_SPLIT },
+    { "cortex-a725", ARMLINT_TUNE_NO_STP_SPLIT },
+    { "cortex-x925",
+      ARMLINT_TUNE_NO_CMP_SELECT | ARMLINT_TUNE_NO_STP_SPLIT },
+    { "neoverse-v3ae", ARMLINT_TUNE_NO_STP_SPLIT },
+    { "apple-m1", ARMLINT_TUNE_NO_CMP_SELECT | ARMLINT_TUNE_NO_STP_SPLIT },
+    { "emag",
+      ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT
+      | ARMLINT_TUNE_NO_STP_SPLIT },
 };
 
 bool armlint_tune_features(const char *core, unsigned *features)
@@ -32692,6 +32709,58 @@ bool check_split_fusion_pair(armlint_state *state, const cs_insn *insn,
             "%s %s", insn->mnemonic, insn->op_str);
     }
     return false;
+}
+
+// === Alignment audit (-a align): an STP across a 16-byte boundary ===
+//
+//   stp   x19, x20, [sp, #8]   ->  str   x19, [sp, #8]
+//                                  str   x20, [sp, #16]
+//
+// SP is 16-byte aligned wherever it is the base of an access (the
+// alignment check both Linux and macOS leave on faults otherwise), so
+// a pair of X registers at an offset of 8 modulo 16 has one register
+// on each side of a 16-byte boundary. Cortex-A520 runs that store at
+// 3.1 cycles where two STRs take 2.0 and the aligned pair 1.0; the
+// other cores timed with tools/ubench run it as fast as the aligned
+// pair. The rewrite adds an instruction and pays only on such a core,
+// which makes it an audit: it reports under -a align, and not at all
+// when -t names a core that was measured not to mind.
+//
+// Only the signed-offset form with an offset that is not negative: a
+// writeback form at 8 modulo 16 would leave SP misaligned, and STR's
+// scaled offset reaches every slot the pair's does above SP. Only X
+// registers: the W, D and Q pairs were not timed across a boundary.
+bool check_stp_across_boundary(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out)
+{
+    if (insn->size != 4 || !(state->features & ARMLINT_AUDIT_ALIGN)
+            || (state->features & ARMLINT_TUNE_NO_STP_SPLIT)) {
+        return false;
+    }
+    uint32_t op = insn_word(insn);
+    // STP Xt, Xt2, [Xn|SP, #imm7 * 8].
+    if ((op & 0xFFC00000u) != 0xA9000000u || ((op >> 5) & 0x1Fu) != 31u) {
+        return false;
+    }
+    int32_t off = ((int32_t)(((op >> 15) & 0x7Fu) ^ 0x40u) - 0x40) * 8;
+    if (off < 0 || (off & 15) != 8) {
+        return false;
+    }
+    char rt1[8], rt2[8];
+    format_ls_rt(rt1, sizeof(rt1), false, 3u, op & 0x1Fu);
+    format_ls_rt(rt2, sizeof(rt2), false, 3u, (op >> 10) & 0x1Fu);
+    out->name = "STP across a 16-byte boundary of the stack "
+                "(alignment audit)";
+    out->start_offset = offset;
+    out->insn_count = 1;
+    clear_finding_strings(out);
+    snprintf(out->detail, sizeof(out->detail),
+        "-> str %s, [sp, #%d] ; str %s, [sp, #%d]: a core that splits "
+        "the pair at the boundary runs it slower than two stores",
+        rt1, off, rt2, off + 8);
+    snprintf(out->lines[0], sizeof(out->lines[0]), "%s %s",
+        insn->mnemonic, insn->op_str);
+    return true;
 }
 
 // === reads of what a call left undefined (-a correctness) ===

@@ -5492,8 +5492,8 @@ static const struct option_spec options[] = {
      "cmpbr, sha3 or fp16; v8 and spidermonkey name a JIT dump;\n"
      "aapcs64 says calls and returns follow the standard"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
-     "also run the pac, imm, const, correctness, fusion or\n"
-     "shrinkwrap audit"},
+     "also run the pac, imm, const, correctness, fusion,\n"
+     "shrinkwrap or align audit"},
     {OPT_TUNE, "-t", "--tune", "CORE",
      "the audits advise for CORE: generic, cortex-a520,\n"
      "cortex-a720, cortex-a725, cortex-x925, neoverse-v3ae,\n"
@@ -6049,10 +6049,12 @@ int main(int argc, char **argv)
                 g_features |= ARMLINT_AUDIT_FUSION;
             } else if (strcmp(value, "shrinkwrap") == 0) {
                 g_features |= ARMLINT_AUDIT_SHRINKWRAP;
+            } else if (strcmp(value, "align") == 0) {
+                g_features |= ARMLINT_AUDIT_ALIGN;
             } else {
                 fprintf(stderr, "%s: unknown --enable audit '%s' "
                     "(known: pac, imm, const, correctness, fusion, "
-                    "shrinkwrap)\n",
+                    "shrinkwrap, align)\n",
                     argv[0], value);
                 return 2;
             }

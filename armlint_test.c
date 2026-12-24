@@ -22936,6 +22936,103 @@ static void test_fusion_tune(void)
     assert(names == known);
 }
 
+// The -a align audit (check_stp_across_boundary): an STP of X
+// registers through SP at 8 modulo 16, and what -t makes of it.
+static const char *const kStpBoundary =
+    "STP across a 16-byte boundary of the stack (alignment audit)";
+
+static void test_stp_across_boundary(void)
+{
+    enum { RET = 0xD65F03C0u };
+    static const struct {
+        uint32_t word;
+        int expect;
+        const char *detail;
+    } cases[] = {
+        // stp x19, x20, [sp, #8]
+        { 0xA900D3F3u, 1,
+          "-> str x19, [sp, #8] ; str x20, [sp, #16]: a core that splits "
+          "the pair at the boundary runs it slower than two stores" },
+        // stp x1, xzr, [sp, #504], the last slot the pair reaches.
+        { 0xA91FFFE1u, 1,
+          "-> str x1, [sp, #504] ; str xzr, [sp, #512]: a core that "
+          "splits the pair at the boundary runs it slower than two "
+          "stores" },
+        // Negatives. stp x19, x20, [sp, #16] is aligned.
+        { 0xA90153F3u, 0, NULL },
+        // stp x19, x20, [x29, #8]: only SP's alignment is known.
+        { 0xA900D3B3u, 0, NULL },
+        // stp x19, x20, [sp, #-8] is below SP.
+        { 0xA93FD3F3u, 0, NULL },
+        // ldp x19, x20, [sp, #8]: a load.
+        { 0xA940D3F3u, 0, NULL },
+        // stp w19, w20, [sp, #8] and stp d8, d9, [sp, #8] were not
+        // timed across a boundary.
+        { 0x2901D3F3u, 0, NULL },
+        { 0x6D00A7E8u, 0, NULL },
+        // stp x19, x20, [sp, #8]! would misalign SP.
+        { 0xA980D3F3u, 0, NULL },
+    };
+    unsigned a520, a720;
+    assert(armlint_tune_features("cortex-a520", &a520));
+    assert(armlint_tune_features("cortex-a720", &a720));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t code[8];
+        write_le32(&code[0], cases[i].word);
+        write_le32(&code[4], RET);
+        assert(run_named_features_check(code, sizeof code,
+                                        ARMLINT_AUDIT_ALIGN, kStpBoundary)
+               == cases[i].expect);
+        // Silent without the audit; reported for a core that splits
+        // the pair and not for one that does not.
+        assert(run_named_features_check(code, sizeof code, 0,
+                                        kStpBoundary) == 0);
+        assert(run_named_features_check(code, sizeof code,
+                                        ARMLINT_AUDIT_ALIGN | a520,
+                                        kStpBoundary) == cases[i].expect);
+        assert(run_named_features_check(code, sizeof code,
+                                        ARMLINT_AUDIT_ALIGN | a720,
+                                        kStpBoundary) == 0);
+        if (cases[i].expect == 1) {
+            armlint_finding f;
+            assert(first_named_finding(code, sizeof code,
+                                       ARMLINT_AUDIT_ALIGN, kStpBoundary,
+                                       &f));
+            assert(f.start_offset == 0 && f.insn_count == 1);
+            assert(f.nedits == 0);
+            assert(strcmp(f.detail, cases[i].detail) == 0);
+        }
+    }
+
+    // The fold of two STRs into an STP leaves the pair alone on a core
+    // that runs it slower: str x19, [sp, #8] ; str x20, [sp, #16].
+    static const char *const kFold = "adjacent STRs foldable into STP";
+    static const struct {
+        uint32_t first, second;
+        int generic, tuned;
+    } folds[] = {
+        { 0xF90007F3u, 0xF9000BF4u, 1, 0 },
+        // [sp, #16] and [sp, #24]: an aligned pair, folded either way.
+        { 0xF9000BF3u, 0xF9000FF4u, 1, 1 },
+        // [x0, #8] and [x0, #16]: nothing known of x0's alignment.
+        { 0xF9000413u, 0xF9000814u, 1, 1 },
+        // ldr x19, [sp, #8] ; ldr x20, [sp, #16]: loads.
+        { 0xF94007F3u, 0xF9400BF4u, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(folds) / sizeof(folds[0]); i++) {
+        uint8_t code[12];
+        write_le32(&code[0], folds[i].first);
+        write_le32(&code[4], folds[i].second);
+        write_le32(&code[8], RET);
+        assert(run_named_features_check(code, sizeof code, 0, kFold)
+               == folds[i].generic);
+        assert(run_named_features_check(code, sizeof code, a720, kFold)
+               == folds[i].generic);
+        assert(run_named_features_check(code, sizeof code, a520, kFold)
+               == folds[i].tuned);
+    }
+}
+
 static void test_const_audit(void)
 {
     uint8_t code[16];
@@ -28134,6 +28231,8 @@ static const char *const kNoRewrite[] = {
     // instruction of armlint's writing to put in any slot.
     "compare split from its conditional branch (fusion audit)",
     "compare split from its conditional select (fusion audit)",
+    // Two STRs in place of the one STP: the window has one slot.
+    "STP across a 16-byte boundary of the stack (alignment audit)",
     // The saves belong after a branch; where is the compiler's choice.
     "callee-saved registers saved on a path that uses none "
     "(shrink-wrap audit)",
@@ -28344,6 +28443,7 @@ int main(void)
     test_split_fusion_pair();
     test_split_fusion_select();
     test_fusion_tune();
+    test_stp_across_boundary();
     test_unpredictable_overlap();
     test_undefined_after_call();
     test_exclusive_pair();

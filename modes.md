@@ -896,6 +896,12 @@ the branch that takes that path. It reuses the frame model of the
 correctness audit and, like `fusion`, says nothing about how often
 the path runs; see [callee-saved registers saved on a path that uses
 none](analyses.md#callee-saved-registers-saved-on-a-path-that-uses-none--a-shrinkwrap).
+`align` reports an `stp` of two X registers through SP at an offset
+of 8 modulo 16, which lies across a 16-byte boundary. A core that
+splits the store there runs two `str` faster, at the cost of an
+instruction, and `-t CORE` drops the finding for a core that does
+not; see [STP across a 16-byte boundary of the
+stack](analyses.md#stp-across-a-16-byte-boundary-of-the-stack--a-align).
 
 ### The cores `-t` names
 
@@ -905,16 +911,23 @@ is worth something on some cores and nothing on others, and it only
 removes findings: without it, or with `-t generic`, they report for
 any core that could gain. The last `-t` on the command line wins.
 
-| `-t` | `cmp`/`cmn`/`tst` + `b.cond` | 32-bit `cmp` + `csel`/`cset` |
-| --- | --- | --- |
-| `generic` | reported | reported |
-| `cortex-a520` | - | - |
-| `cortex-a720` | reported | reported |
-| `cortex-a725` | reported | reported |
-| `cortex-x925` | reported | - |
-| `neoverse-v3ae` | reported | reported |
-| `apple-m1` | reported | - |
-| `emag` | - | - |
+| `-t` | `cmp`/`cmn`/`tst` + `b.cond` | 32-bit `cmp` + `csel`/`cset` | `stp` across a boundary |
+| --- | --- | --- | --- |
+| `generic` | reported | reported | reported |
+| `cortex-a520` | - | - | reported, and not folded into |
+| `cortex-a720` | reported | reported | - |
+| `cortex-a725` | reported | reported | - |
+| `cortex-x925` | reported | - | - |
+| `neoverse-v3ae` | reported | reported | - |
+| `apple-m1` | reported | - | - |
+| `emag` | - | - | - |
+
+The first two columns are the findings of `-a fusion` and the third
+that of `-a align`. On the one core that runs such an `stp` slower
+than two `str`, the Cortex-A520, `-t` also keeps the [`ldr`/`str`
+fold](analyses.md#adjacent-ldrstr-foldable-into-ldpstp) from
+proposing one: that is the only finding outside the audits it
+removes.
 
 Each row is what [`tools/ubench`](tools.md#microbenchmarks) measured
 on that core, the adjacent pair against the split one, and not what

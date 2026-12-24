@@ -1,0 +1,13 @@
+STP across a 16-byte boundary of the stack (alignment audit) at offset: 0x4 <_main+0x4>: -> str x19, [sp, #8] ; str x20, [sp, #16]: a core that splits the pair at the boundary runs it slower than two stores (1 instructions)
+  stp x19, x20, [sp, #8]
+
+STP across a 16-byte boundary of the stack (alignment audit) at offset: 0x8 <_main+0x8>: -> str x21, [sp, #40] ; str xzr, [sp, #48]: a core that splits the pair at the boundary runs it slower than two stores (1 instructions)
+  stp x21, xzr, [sp, #0x28]
+
+Optimization opportunities by type:
+       2  STP across a 16-byte boundary of the stack (alignment audit)
+
+Optimization opportunities by function:
+       2  _main
+
+2 optimization opportunities in 10 instructions

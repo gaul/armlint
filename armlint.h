@@ -273,6 +273,14 @@ void armlint_state_reset(armlint_state *state);
 // check_frame_consistency.
 #define ARMLINT_AUDIT_SHRINKWRAP (1u << 21)
 
+// Alignment audit (-a align): an STP of two X registers at an SP
+// offset of 8 modulo 16. SP is 16-byte aligned wherever it addresses
+// memory, so the pair's 16 bytes lie across a 16-byte boundary, and a
+// core that splits such a store runs it slower than the two STRs it
+// replaces. The rewrite is those two STRs, one instruction more, and
+// it pays only on such a core. See check_stp_across_boundary.
+#define ARMLINT_AUDIT_ALIGN (1u << 22)
+
 // Tuning bits, in the same word: what the core the code is tuned for
 // does not do, so that an audit whose advice depends on the core
 // stays quiet where that core would not reward it. With none set the
@@ -284,8 +292,17 @@ void armlint_state_reset(armlint_state *state);
 // The core does not fuse a 32-bit CMP with a following CSEL or CSET.
 #define ARMLINT_TUNE_NO_CMP_SELECT (1u << 25)
 
+// The core runs an STP of X registers that lies across a 16-byte
+// boundary no slower than two STRs, so the alignment audit has
+// nothing to say.
+#define ARMLINT_TUNE_NO_STP_SPLIT (1u << 26)
+// The one bit that says what the core does: it runs that STP slower
+// than the two STRs. The fold of two STRs into an STP then leaves such
+// a pair alone, where the bits above only quiet an audit.
+#define ARMLINT_TUNE_STP_ALIGNED (1u << 27)
 #define ARMLINT_TUNE_MASK \
-    (ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT)
+    (ARMLINT_TUNE_NO_CMP_BRANCH | ARMLINT_TUNE_NO_CMP_SELECT \
+     | ARMLINT_TUNE_NO_STP_SPLIT | ARMLINT_TUNE_STP_ALIGNED)
 
 // The tuning bits of the core named `core`, spelled as -mcpu spells
 // it, into *features. False for a name that is not in the table.
@@ -1050,6 +1067,12 @@ bool check_pac_zero_disc_indirect(armlint_state *state, const cs_insn *insn,
 // audit)".
 bool check_imm_misfit_audit(armlint_state *state, const cs_insn *insn,
                             size_t offset, armlint_finding *out);
+
+// Alignment audit (opt-in, ARMLINT_AUDIT_ALIGN / -a align): STP of
+// two X registers at [sp, #imm] with imm 8 modulo 16 and not
+// negative. One instruction, no edits: the rewrite is two STRs.
+bool check_stp_across_boundary(armlint_state *state, const cs_insn *insn,
+                               size_t offset, armlint_finding *out);
 
 // Fusion audit (opt-in, ARMLINT_AUDIT_FUSION / -a fusion): CMP, CMN
 // or TST (immediate or unshifted register), then one to three

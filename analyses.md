@@ -5447,6 +5447,58 @@ Reported as "callee-saved registers saved on a path that uses none
   in 806K, libc.so.6 6 in 301K, libcrypto.so.3 4 in 714K. The first
   two are far ahead of the rest for their size.
 
+## STP across a 16-byte boundary of the stack (`-a align`)
+
+```
+stp   x19, x20, [sp, #8]    ->  str   x19, [sp, #8]
+                                str   x20, [sp, #16]
+```
+
+Reported as "STP across a 16-byte boundary of the stack (alignment
+audit)", only under `-a align`.
+
+* SP is 16-byte aligned wherever it is the base of an access: Linux
+  and macOS both leave the SP alignment check on, and the access
+  faults otherwise. So a pair of X registers at an offset of 8 modulo
+  16 has one register on each side of a 16-byte boundary, and that is
+  known from the instruction alone.
+* What it costs depends on the core. Timed with
+  [`tools/ubench`](tools.md#microbenchmarks), the Cortex-A520 runs
+  such an `stp` at 3.1 cycles, two `str` to the same slots at 2.0,
+  and the aligned pair at 1.0. Cortex-A720, A725 and X925, Neoverse
+  V3AE and Apple's M1 run it at 0.5, the same as the aligned pair and
+  half of the two stores; Ampere eMAG takes 2.0 for all three.
+* So the rewrite pays on a core like the A520 and costs an
+  instruction and a store slot everywhere else, which makes it an
+  audit and not a fold. `-t CORE` drops the finding for the cores
+  measured not to mind, which is every core in [the
+  table](modes.md#the-cores--t-names) but the A520.
+* LLVM has a tuning feature for the same cost, `stp-aligned-only`,
+  under which its load/store optimizer forms only the pairs it can
+  show are aligned to their own size. It gives the feature to the
+  Ampere-1 family alone; its Cortex-A520 tuning does not have it.
+* The form reported is the signed-offset `stp` of two X registers,
+  the zero register included, with SP as its base and an offset that
+  is not negative. Left out:
+  * a pre-indexed pair at 8 modulo 16, which would leave SP
+    misaligned and does not occur;
+  * a pair through any other base, x29 included, whose alignment the
+    instruction does not show;
+  * W, D and Q pairs and every `ldp`: the A520 loads a pair at 8
+    modulo 16 as fast as an aligned one, and the others were not
+    timed across a boundary.
+* The finding carries no edits: two instructions do not fit the one
+  slot.
+* With `-t cortex-a520` the [`ldr`/`str`
+  fold](#adjacent-ldrstr-foldable-into-ldpstp) leaves two X stores
+  through SP alone when the pair would land on such an offset.
+  librustc_driver's findings for that fold go from 135 to 96 and
+  `go`'s from 11,484 to 5,792.
+* Counts: 93,546 in librustc_driver's 26.0M instructions, 24,729 in
+  `go`'s 1.69M, 914 in `dyld`, 412 in `ssh` and 46 in `/bin/bash`.
+  Go keeps the return address at `[sp]` and its locals from
+  `[sp, #8]`, which is why its rate is the highest.
+
 ## UNPREDICTABLE register overlap (`-a correctness`)
 
 *Correctness audit: reported only under `-a correctness`.*
